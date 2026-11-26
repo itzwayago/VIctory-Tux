@@ -108,6 +108,9 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// `[earlydepthstencil]`: depth and stencil are tested before the pixel
+    /// program runs (ShaderFlags bit 3, no SFI0 bit).
+    pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -229,6 +232,13 @@ pub fn table_constants() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_TABLE_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether pixel shaders with `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` declare
+/// `[earlydepthstencil]` (`VICTORY_EARLY_DEPTH=0` disables it; on by default).
+pub fn early_depth_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).

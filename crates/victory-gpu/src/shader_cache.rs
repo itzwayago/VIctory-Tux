@@ -115,6 +115,9 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
+            "VICTORY_WAVE_LDS_LOOSE",
+            "VICTORY_SCC_LOCAL_ANY",
+            "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_FLAGS",
             "VICTORY_F16_NEAREST",
             "VICTORY_HELPER_OWN",
@@ -144,6 +147,9 @@ fn build() -> [u8; 32] {
         }
         if victory_shader::emit::table_constants() {
             bytes.extend_from_slice(b"VICTORY_TABLE_CONSTANTS=1");
+        }
+        if victory_shader::emit::early_depth_on() {
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
         }
         bytes
     });

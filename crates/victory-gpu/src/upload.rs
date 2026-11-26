@@ -93,23 +93,38 @@ impl Upload {
             return Some(Upload(Kind::Heap(vec![0; len])));
         }
         let n = len.max(1).div_ceil(BLOCK);
-        let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
-        let (a, first) = match found {
-            Some(place) => place,
-            None => {
-                let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
-                crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
-                tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
-                (arenas.len() - 1, 0)
+        let at = {
+            let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+            let found = arenas
+                .iter()
+                .enumerate()
+                .find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
+            match found {
+                Some((a, first)) => {
+                    let arena = &mut arenas[a];
+                    arena.taken[first..first + n].fill(true);
+                    arena.at + first * BLOCK
+                }
+                None => {
+                    drop(arenas);
+                    let blocks = n.max(ARENA / BLOCK);
+                    let bytes = blocks * BLOCK;
+                    let at = reserve(bytes)?;
+                    crate::shadow::register(at, at as u64, bytes as u64);
+                    tracing::info!(
+                        at = format_args!("{at:#x}"),
+                        bytes,
+                        "memory for lists' uploads, where shaders reach it by address"
+                    );
+                    let mut taken = vec![false; blocks];
+                    taken[..n].fill(true);
+                    let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+                    arenas.push(Arena { at, taken });
+                    at
+                }
             }
         };
-        let arena = &mut arenas[a];
-        arena.taken[first..first + n].fill(true);
-        let at = arena.at + first * BLOCK;
-        // SAFETY: the blocks are the arena's and nobody else's now.
+        // SAFETY: the blocks are exclusively owned now; zero outside the lock.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
         Some(Upload(Kind::Low(at, len)))
     }

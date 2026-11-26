@@ -1711,7 +1711,75 @@ mod relay_tests {
 }
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static POOL: Mutex<SnapshotPool> = Mutex::new(SnapshotPool { buffers: Vec::new(), bytes: 0 });
+
+#[derive(Default)]
+struct SnapshotPool {
+    /// Descending capacity order, preserved on insertion and removal.
+    buffers: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl SnapshotPool {
+    fn take(&mut self, n: usize) -> Option<Vec<u8>> {
+        let most = n.saturating_mul(4).max(1 << 20);
+        let i = self.buffers.partition_point(|v| v.capacity() >= n).checked_sub(1)?;
+        if self.buffers[i].capacity() > most {
+            return None;
+        }
+        let v = self.buffers.remove(i);
+        self.bytes -= v.capacity();
+        Some(v)
+    }
+
+    fn put(&mut self, v: Vec<u8>) {
+        let capacity = v.capacity();
+        let i = self.buffers.partition_point(|b| b.capacity() >= capacity);
+        self.buffers.insert(i, v);
+        self.bytes += capacity;
+    }
+
+    /// Normal returns keep the largest buffers, including one oversized buffer.
+    fn keep_largest(&mut self, count: usize, most: usize) -> Vec<Vec<u8>> {
+        if self.buffers.len() <= count && self.bytes <= most {
+            return Vec::new();
+        }
+        let (mut keep, mut bytes) = (0, 0usize);
+        for v in self.buffers.iter().take(count) {
+            let next = bytes.saturating_add(v.capacity());
+            if keep > 0 && next > most {
+                break;
+            }
+            keep += 1;
+            bytes = next;
+        }
+        self.bytes = bytes;
+        self.buffers.split_off(keep)
+    }
+
+    /// Pressure sweeps keep the smallest buffers. An idle sweep takes the whole pool.
+    fn keep_smallest(&mut self, most: usize) -> Vec<Vec<u8>> {
+        if most == 0 {
+            self.bytes = 0;
+            return std::mem::take(&mut self.buffers);
+        }
+        if self.bytes <= most {
+            return Vec::new();
+        }
+        let (mut keep, mut bytes) = (0, 0usize);
+        for v in self.buffers.iter().rev() {
+            let next = bytes.saturating_add(v.capacity());
+            if next > most {
+                break;
+            }
+            keep += 1;
+            bytes = next;
+        }
+        self.bytes = bytes;
+        let kept = self.buffers.split_off(self.buffers.len() - keep);
+        std::mem::replace(&mut self.buffers, kept)
+    }
+}
 
 /// When a snapshot buffer was last taken from or given back to [`POOL`]
 /// ([`crate::host::moment`]), for [`let_go_idle_snapshots`].
@@ -1722,19 +1790,12 @@ static POOL_USED: AtomicU64 = AtomicU64::new(0);
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
 fn pooled(n: usize) -> Vec<u8> {
-    POOL_USED.store(crate::host::moment(), Ordering::Relaxed);
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+    let reused = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        POOL_USED.store(crate::host::moment(), Ordering::Relaxed);
+        pool.take(n)
     };
+    let mut v = reused.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -1758,21 +1819,14 @@ fn snapshots_kept() -> usize {
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
-    POOL_USED.store(crate::host::moment(), Ordering::Relaxed);
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
-            break;
-        }
-        kept += 1;
-    }
+    let count = snapshots_kept();
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        POOL_USED.store(crate::host::moment(), Ordering::Relaxed);
+        pool.put(v);
+        pool.keep_largest(count, KEPT)
+    };
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(pool);
     drop(gone);
 }
 
@@ -1803,7 +1857,7 @@ fn let_go_idle_snapshots() {
     };
     let gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        trim_pool(&mut pool, most)
+        pool.keep_smallest(most)
     };
     // (Given back to the kernel without the lock.)
     drop(gone);
@@ -1822,24 +1876,6 @@ fn snapshots_to_keep(idle: bool, pressured: bool) -> Option<usize> {
     }
 }
 
-/// Keeps the smallest buffers of `pool`, up to `most` bytes of capacity in
-/// all, and returns the others (largest first) for the caller to free.
-fn trim_pool(pool: &mut Vec<Vec<u8>>, most: usize) -> Vec<Vec<u8>> {
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let mut total = 0usize;
-    let mut keep = 0;
-    for v in pool.iter().rev() {
-        total = total.saturating_add(v.capacity());
-        if total > most {
-            break;
-        }
-        keep += 1;
-    }
-    let first_kept = pool.len() - keep;
-    let kept = pool.split_off(first_kept);
-    std::mem::replace(pool, kept)
-}
-
 #[cfg(test)]
 mod pool_tests {
     use super::*;
@@ -1848,19 +1884,29 @@ mod pool_tests {
         pool.iter().map(Vec::capacity).collect()
     }
 
+    fn make_pool(mibs: &[usize]) -> SnapshotPool {
+        let mut pool = SnapshotPool::default();
+        for &n in mibs {
+            pool.put(Vec::with_capacity(n << 20));
+        }
+        pool
+    }
+
     #[test]
     fn trimming_keeps_the_smallest_up_to_the_limit() {
-        let mut pool: Vec<Vec<u8>> = [8usize, 1, 4, 2].iter().map(|&n| Vec::with_capacity(n << 20)).collect();
-        let gone = trim_pool(&mut pool, 7 << 20);
-        assert_eq!(sizes(&pool), [4 << 20, 2 << 20, 1 << 20]);
+        let mut pool = make_pool(&[8, 1, 4, 2]);
+        let gone = pool.keep_smallest(7 << 20);
+        assert_eq!(sizes(&pool.buffers), [4 << 20, 2 << 20, 1 << 20]);
         assert_eq!(sizes(&gone), [8 << 20]);
+        assert_eq!(pool.bytes, 7 << 20);
     }
 
     #[test]
     fn trimming_to_nothing_empties_the_pool() {
-        let mut pool: Vec<Vec<u8>> = [3usize, 1].iter().map(|&n| Vec::with_capacity(n << 20)).collect();
-        let gone = trim_pool(&mut pool, 0);
-        assert!(pool.is_empty());
+        let mut pool = make_pool(&[3, 1]);
+        let gone = pool.keep_smallest(0);
+        assert!(pool.buffers.is_empty());
+        assert_eq!(pool.bytes, 0);
         assert_eq!(sizes(&gone), [3 << 20, 1 << 20]);
     }
 
@@ -1868,9 +1914,10 @@ mod pool_tests {
     fn a_buffer_past_the_limit_goes_even_alone() {
         // `give_back` always keeps its largest buffer; under pressure that
         // one goes too.
-        let mut pool = vec![Vec::<u8>::with_capacity(600 << 20)];
-        let gone = trim_pool(&mut pool, POOL_PRESSURED_KEPT);
-        assert!(pool.is_empty());
+        let mut pool = make_pool(&[600]);
+        let gone = pool.keep_smallest(POOL_PRESSURED_KEPT);
+        assert!(pool.buffers.is_empty());
+        assert_eq!(pool.bytes, 0);
         assert_eq!(gone.len(), 1);
     }
 
@@ -1904,12 +1951,12 @@ mod pool_tests {
             v.resize(v.capacity(), 1);
             give_back(v);
         }
-        let kept: usize = POOL.lock().unwrap().iter().map(Vec::capacity).sum();
+        let kept: usize = POOL.lock().unwrap().bytes;
         let full = private_kib();
-        let gone = trim_pool(&mut POOL.lock().unwrap(), POOL_PRESSURED_KEPT);
+        let gone = POOL.lock().unwrap().keep_smallest(POOL_PRESSURED_KEPT);
         drop(gone);
         let pressed = private_kib();
-        let gone = trim_pool(&mut POOL.lock().unwrap(), 0);
+        let gone = POOL.lock().unwrap().keep_smallest(0);
         drop(gone);
         let idle = private_kib();
         eprintln!(
@@ -1920,7 +1967,7 @@ mod pool_tests {
             idle.saturating_sub(start)
         );
         assert!(pressed.saturating_sub(start) <= (POOL_PRESSURED_KEPT >> 10) + 8 * 1024);
-        assert!(POOL.lock().unwrap().is_empty());
+        assert!(POOL.lock().unwrap().buffers.is_empty());
     }
 }
 
@@ -3755,7 +3802,7 @@ pub(crate) fn memory() -> [u64; 6] {
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        (pool.buffers.len() as u64, pool.bytes as u64)
     };
     [
         LIVE[0].load(Ordering::Relaxed),

@@ -88,6 +88,37 @@ impl TablePlan {
 }
 
 impl TableGroup {
+    fn snapshot_required(&self, state: &State, compute: bool) -> bool {
+        self.has_cbv
+            || match state.roots_ref(compute).get(usize::from(self.slot)) {
+                Some(&Root::Table(table)) => state.heap_of(table).is_some_and(|heap| {
+                    heap.host()
+                        .is_some_and(|host| self.needs_snapshot(heap, host.count(), table))
+                }),
+                _ => false,
+            }
+    }
+
+    fn indexed_descriptor(&self, state: &State, compute: bool, index: &RootIndexedView) -> u32 {
+        let constant = state.user_value(
+            compute,
+            index.constant_slot,
+            RootType::Constants,
+            index.constant_dword,
+        );
+        // The shader adds i32 byte offsets and shifts by 5.
+        index.byte_offset.wrapping_add(constant << index.shift) / 32
+    }
+
+    fn snapshot_count(&self, state: &State, compute: bool, half: &[(u8, u32)]) -> u32 {
+        self.indexed
+            .iter()
+            .map(|index| self.indexed_descriptor(state, compute, index))
+            .chain(half.iter().filter(|&&(s, _)| s == self.slot).map(|&(_, at)| at / 8))
+            .fold(self.max_dword / 8, u32::max)
+            + 1
+    }
+
     fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
         let i = self
             .by_descriptor
@@ -1649,13 +1680,26 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        // Stages reading different lengths of the same native table share
+        // its largest snapshot. Resource readiness remains stage-specific.
+        let extents = if p.stages.len() > 1 {
+            self.table_extents(
+                p.stages.iter().map(|stage| {
+                    let t = stage.translated();
+                    (&t.tables, t.host.half_views.as_slice())
+                }),
+                compute,
+            )
+        } else {
+            Few::default()
+        };
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, &t.host.half_views, compute);
+            let made = self.tables_with_extents(list, &t.tables, &t.host.half_views, compute, &extents);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2956,8 +3000,16 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        let profiled = if crate::gpuprof::on() {
+            crate::gpuprof::before(&list.list, &format!("dispatch {}", p.name))
+        } else {
+            None
+        };
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if let Some(slot) = profiled {
+            crate::gpuprof::after(&list.list, slot);
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
@@ -2996,13 +3048,23 @@ impl State {
                 })
             }),
         };
-        let depth = match role {
-            Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air | Role::Reflect => image,
-        };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+        let Some((of, image)) = image else {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
+        };
+        let depth = match role {
+            Role::Resolve => {
+                let Some((seen, depth)) = entry(ResourceType::Srv, DEPTH) else {
+                    once!(?role, "no stand-in for the indirect light: other tables");
+                    return false;
+                };
+                if (seen.Width, seen.Height) != (of.Width, of.Height) {
+                    once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
+                    return false;
+                }
+                Some(depth)
+            }
+            Role::Radiance | Role::Air | Role::Reflect => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = match role {
@@ -3010,7 +3072,7 @@ impl State {
             Role::Radiance | Role::Air => 26,
         };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        if of.Format.0 != format || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
@@ -3040,8 +3102,8 @@ impl State {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return None;
         };
-        let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
-            View::Shader(r, _) | View::Unordered(r, ..) => r,
+        let resource = match (kind, crate::descriptor::view(table + u64::from(offset) * 4)?) {
+            (ResourceType::Srv, View::Shader(r, _)) | (ResourceType::Uav, View::Unordered(r, ..)) => r,
             _ => return None,
         };
         let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
@@ -3385,8 +3447,12 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    let profiled = self.profile(list, "mesh");
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    if let Some(slot) = profiled {
+                        crate::gpuprof::after(&list.list, slot);
+                    }
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -3522,6 +3588,54 @@ impl State {
     /// afresh as well, with that view in the unsigned format of the same
     /// layout (`descriptor::host::half_view`): the title's own slot keeps
     /// the title's format for the shaders that read it as floats.
+    /// Only valid fresh ranges participate: direct heap users keep their
+    /// original binding, and an invalid stage cannot enlarge another stage.
+    fn table_extents<'a>(
+        &self,
+        plans: impl IntoIterator<Item = (&'a TablePlan, &'a [(u8, u32)])>,
+        compute: bool,
+    ) -> Few<(u8, u32), 16> {
+        let mut extents: Few<(u8, u32), 16> = Few::default();
+        for (plan, half) in plans {
+            for group in &plan.groups {
+                let half_needs = half.iter().any(|&(s, at)| {
+                    s == group.slot
+                        && matches!(self.roots_ref(compute).get(usize::from(s)), Some(&Root::Table(table))
+                            if crate::descriptor::view(table + u64::from(at) * 4)
+                                .is_some_and(|v| crate::descriptor::host::half_view(&v).is_some()))
+                });
+                if !group.snapshot_required(self, compute) && !half_needs {
+                    continue;
+                }
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                    continue;
+                };
+                let Some(heap) = self.heap_of(table) else {
+                    continue;
+                };
+                if heap.samplers() || (table - heap.start) % 32 != 0 || heap.host().is_none() {
+                    continue;
+                }
+                let n = group.snapshot_count(self, compute, half);
+                if n > crate::descriptor::host::DYNAMIC
+                    || table
+                        .checked_add(u64::from(n - 1) * 32)
+                        .and_then(|handle| heap.index(handle))
+                        .is_none()
+                {
+                    continue;
+                }
+                if let Some((_, count)) = extents.iter_mut().find(|(slot, _)| *slot == group.slot) {
+                    *count = (*count).max(n);
+                } else {
+                    extents.push((group.slot, n));
+                }
+            }
+        }
+        extents
+    }
+
+    #[cfg(test)]
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
@@ -3529,36 +3643,26 @@ impl State {
         half: &[(u8, u32)],
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        self.tables_with_extents(list, plan, half, compute, &[])
+    }
+
+    fn tables_with_extents(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        half: &[(u8, u32)],
+        compute: bool,
+        extents: &[(u8, u32)],
+    ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         let table_raw = crate::port_cbv::table_raw_in_slot() && crate::port_cbv::in_place_on();
+        // Tables containing CBVs always take a dynamic snapshot so slots stay
+        // immutable for the lifetime of in-flight frames (prevents GPU hangs
+        // when the title reuses heap slots across relayed submissions).
         for group in &plan.groups {
-            let slot = group.slot;
-            let root_table = match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::Table(table)) => Some(table),
-                _ => None,
-            };
-            let cbv_needs_copy = group.has_cbv
-                && (!table_raw
-                    || !group.indexed.is_empty()
-                    || root_table.is_none_or(|table| {
-                        group.entries.iter().any(|u| {
-                            u.kind == ResourceType::Cbv
-                                && !matches!(
-                                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4),
-                                    Some(View::Constant(address, size))
-                                        if crate::descriptor::host::constant_copy(address, size).is_some()
-                                )
-                        })
-                    }));
-            let needs_snapshot = cbv_needs_copy
-                || root_table.is_some_and(|table| {
-                    self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    })
-                });
-            if needs_snapshot {
+            if group.snapshot_required(self, compute) {
+                let slot = group.slot;
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
@@ -3640,7 +3744,11 @@ impl State {
             );
             selected.sort_unstable();
             selected.dedup();
-            let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
+            let own_n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
+            let n = extents
+                .iter()
+                .find(|&&(s, _)| s == slot)
+                .map_or(own_n, |&(_, e)| e.max(own_n));
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
                 || last.and_then(|handle| heap.index(handle)).is_none()
@@ -3963,11 +4071,15 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            let profiled = self.profile(list, "draw");
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if let Some(slot) = profiled {
+                crate::gpuprof::after(&list.list, slot);
+            }
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4068,11 +4180,15 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let profiled = self.profile(list, "indexed");
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if let Some(slot) = profiled {
+                crate::gpuprof::after(&list.list, slot);
+            }
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4161,6 +4277,15 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    /// [`crate::gpuprof::before`] for what the bound pipeline records now.
+    fn profile(&self, list: &HostList, what: &str) -> Option<u32> {
+        if !crate::gpuprof::on() {
+            return None;
+        }
+        let name = crate::pipeline::host_pipeline(self.pipeline as This).map_or("?", |p| p.name.as_str());
+        crate::gpuprof::before(&list.list, &format!("{what} {name}"))
+    }
+
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
@@ -4358,6 +4483,7 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        let profiled = self.profile(list, &format!("indirect{kind}x{max}"));
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -4370,6 +4496,9 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        if let Some(slot) = profiled {
+            crate::gpuprof::after(&list.list, slot);
+        }
         if kind == MESH {
             self.mesh_scissor(list, false);
         }

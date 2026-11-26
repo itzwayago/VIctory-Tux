@@ -4131,14 +4131,27 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
 
 /// The host copy a constant buffer of `size` bytes at title `address` can be
 /// read from in place as a raw SRV (`VICTORY_TABLE_CONSTANTS=1`), and the
-/// byte length covered by the view (`size` clamped to the copy, dword-aligned).
-/// `None` if no host copy holds it or its offset in the copy is not 16-byte aligned.
+/// byte length covered by the view (`size`, dword-aligned).
+///
+/// Only VRAM card-backed copies (`card_sides().is_some()`) that cover the full
+/// `size` at a 16-byte aligned offset are eligible: CPU-backed shared buffers
+/// and in-place cross-adapter buffers can be overwritten by the next frame's
+/// CPU work while an earlier relayed submission is still executing on the GPU.
 pub(crate) fn constant_copy(address: u64, size: u32) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64)> {
-    let shadow = crate::shadow::find(address, u64::from(size).max(1))
-        .or_else(|| crate::shadow::find(address, 1))?;
+    let want = u64::from(size);
+    if want == 0 {
+        return None;
+    }
+    let shadow = crate::shadow::find(address, want)?;
+    if shadow.in_place() || shadow.card_sides().is_none() {
+        return None;
+    }
     shadow.offset_in(address)?;
+    if shadow.left(address) < want {
+        return None;
+    }
     let offset = shadow.offset(address);
-    let len = u64::from(size).min(shadow.left(address)) & !3;
+    let len = want & !3;
     (len > 0 && crate::port_cbv::raw_ok(offset)).then_some((shadow, len))
 }
 
