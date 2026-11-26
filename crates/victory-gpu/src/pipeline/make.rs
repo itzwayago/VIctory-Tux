@@ -197,7 +197,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// and every compute pipeline: its first dispatch waits for it, and a frame
 /// that first dispatches hundreds of them (the world's) waited minutes.
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && (p.compute() || super::library::wanted_early(&p.key)) {
+    if !p.shaders.is_empty() && (p.compute || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
