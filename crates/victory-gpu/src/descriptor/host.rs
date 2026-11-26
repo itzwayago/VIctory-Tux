@@ -170,9 +170,13 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Slots that go on showing an older view of a texture while the newer one
+    /// waits in the queue ([`keep_views`], [`keep_shown`]); given up when the
+    /// card has no room ([`HostHeap::yield_kept_views`]).
+    keeping: Mutex<std::collections::BTreeSet<u32>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<(u32, Taken)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1453,7 +1457,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -1526,6 +1530,98 @@ pub(crate) fn near_heaps(va: u64) -> String {
         text.push_str(&format!("; {kind} heap {start:#x}+{bytes:#x}: {place}"));
     }
     text
+}
+
+/// Dynamic slots given out and given back since the start, for the log of
+/// a failed search.
+static GIVEN: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// Which dynamic slots are taken, a bit each, searched a word at a time.
+pub(crate) struct Taken {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Taken {
+    fn new(len: usize) -> Self {
+        Self { words: vec![0; len.div_ceil(64)], len }
+    }
+
+    /// Whether slot `at` is taken; `None` past the end.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn get(&self, at: usize) -> Option<bool> {
+        (at < self.len).then(|| self.words[at / 64] >> (at % 64) & 1 != 0)
+    }
+
+    /// The first of `n` free slots in a row within `[from, to)`.
+    fn find(&self, from: usize, to: usize, n: usize) -> Option<usize> {
+        let to = to.min(self.len);
+        let mut run = 0usize;
+        let mut at = from;
+        while at < to {
+            let bit = at % 64;
+            let span = (64 - bit).min(to - at);
+            let mask = if span == 64 { u64::MAX } else { (1u64 << span) - 1 };
+            let word = (self.words[at / 64] >> bit) & mask;
+            if word == 0 {
+                run += span;
+                if run >= n {
+                    return Some(at + span - run);
+                }
+                at += span;
+            } else if word == mask {
+                run = 0;
+                at += span;
+            } else {
+                let free = word.trailing_zeros() as usize;
+                run += free;
+                if run >= n {
+                    return Some(at + free - run);
+                }
+                let held = (!(word >> free)).trailing_zeros() as usize;
+                run = 0;
+                at += free + held;
+            }
+        }
+        None
+    }
+
+    /// Marks `[from, to)` taken or free; how many changed.
+    fn set(&mut self, from: usize, to: usize, taken: bool) -> usize {
+        let to = to.min(self.len);
+        let mut changed = 0;
+        let mut at = from;
+        while at < to {
+            let bit = at % 64;
+            let span = (64 - bit).min(to - at);
+            let mask = (if span == 64 { u64::MAX } else { (1u64 << span) - 1 }) << bit;
+            let word = &mut self.words[at / 64];
+            if taken {
+                changed += (!*word & mask).count_ones() as usize;
+                *word |= mask;
+            } else {
+                changed += (*word & mask).count_ones() as usize;
+                *word &= !mask;
+            }
+            at += span;
+        }
+        changed
+    }
+
+    /// The longest run of free slots (for the log of a failed search).
+    fn longest_free(&self) -> usize {
+        let (mut best, mut run) = (0, 0);
+        for at in 0..self.len {
+            if self.words[at / 64] >> (at % 64) & 1 != 0 {
+                run = 0;
+            } else {
+                run += 1;
+                best = best.max(run);
+            }
+        }
+        best
+    }
 }
 
 /// The host's limit for shader-visible view heaps on resource binding
@@ -1761,7 +1857,8 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            keeping: Mutex::default(),
+            next: Mutex::new((0, Taken::new(extra as usize))),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1888,25 +1985,25 @@ impl HostHeap {
         let cursor = *next as usize;
         let end = self.dynamic as usize;
         let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // (A run cannot wrap past the end: the two passes are searched apart.)
+        let found = if enough { taken.find(cursor, end, n).or_else(|| taken.find(0, second_end, n)) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let failed = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if failed.is_power_of_two() {
+                    tracing::info!(
+                        failed,
+                        n,
+                        free = self.free.load(std::sync::atomic::Ordering::Relaxed),
+                        longest = taken.longest_free(),
+                        slots = end,
+                        given_out = GIVEN[0].load(std::sync::atomic::Ordering::Relaxed),
+                        given_back = GIVEN[1].load(std::sync::atomic::Ordering::Relaxed),
+                        "dynamic descriptor slots: a table found no run of free slots"
+                    );
+                }
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
@@ -1920,8 +2017,9 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        taken.set(first, first + n, true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        GIVEN[0].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
     }
@@ -2550,6 +2648,32 @@ impl HostHeap {
         }
     }
 
+    /// When the card has no room for textures queued to upload, release old
+    /// textures held by slots waiting for a newer view so the sweep can reclaim
+    /// their VRAM.
+    pub(crate) fn yield_kept_views(&self) -> u64 {
+        let slots = std::mem::take(&mut *self.keeping.lock().unwrap_or_else(|e| e.into_inner()));
+        if slots.is_empty() {
+            return 0;
+        }
+        let mut n = 0;
+        for index in slots {
+            let _held = self.made.lock(index);
+            if self.made.get(index).is_some_and(|key| key != 0) {
+                self.unmake(index);
+                n += 1;
+            }
+        }
+        KEPT_YIELDED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
+    /// How many slots currently keep showing an older texture while a newer
+    /// view waits in the queue.
+    pub(crate) fn keeping_now(&self) -> usize {
+        self.keeping.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
     fn unmake(&self, index: u32) {
@@ -2810,11 +2934,11 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        if (at as usize) < end {
+            let given = guard.1.set(at as usize, end, false) as u32;
+            GIVEN[1].fetch_add(u64::from(given), std::sync::atomic::Ordering::Relaxed);
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
     }
 
@@ -2933,6 +3057,12 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if kept_views_yield() {
+            let mut keeping = self.keeping.lock().unwrap_or_else(|e| e.into_inner());
+            if !keeping.is_empty() {
+                keeping.remove(&index);
+            }
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3359,6 +3489,9 @@ impl HostHeap {
                 let kin = kin(&old, &view);
                 if kin == Kin::Same {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if kept_views_yield() {
+                        self.keeping.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+                    }
                     drop(held);
                     self.unmake_stale(index, stale);
                     return Some(view);
@@ -3370,6 +3503,9 @@ impl HostHeap {
                     let kept = kin.kept(keep_shown());
                     rewritten(kin, kept);
                     if kept {
+                        if kept_views_yield() {
+                            self.keeping.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+                        }
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
@@ -4682,6 +4818,20 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
 /// Writes of a slot with another view of the placed texture it showed,
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Slots made null since the start because they kept showing an older texture
+/// while the card had no room for the newer one ([`HostHeap::yield_kept_views`]).
+pub(crate) static KEPT_YIELDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Slots showing an older texture as of the texture queue's last pass.
+pub(crate) static KEEPING_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a slot keeping an older texture while a newer view waits gives it up
+/// when the card has no room (`VICTORY_KEPT_VIEWS_YIELD=0` disables it).
+pub(crate) fn kept_views_yield() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEPT_VIEWS_YIELD").is_none_or(|v| v != "0"))
+}
 
 /// Whether a slot written with another view of the placed texture it
 /// shows keeps showing the old one until the new is made;

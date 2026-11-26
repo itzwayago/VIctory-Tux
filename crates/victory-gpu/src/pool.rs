@@ -38,26 +38,25 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
-/// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// Sets how many empty blocks stay, by the card's remaining headroom below
+/// 85 % of its DXGI budget ([`crate::host::keep_freed`]), clamped to
+/// `SPARE..=SPARE_KEPT`, and reclaims excess empty blocks immediately so
+/// unused blocks cannot stay deadlocked in VRAM when allocations stop.
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    if !crate::residency::on() {
-        SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+    let pressure = crate::residency::on() && crate::residency::pressured();
+    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let prev = SPARES.swap(limit, Ordering::Relaxed);
+    let tight = memory.is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 80);
+    if !crate::residency::on() && limit >= prev && !tight {
         return;
     }
-    // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
-    // spares while the system is short of memory, and idle blocks let go now,
-    // not at the pool's next allocation.)
-    let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
+        let staging_limit = if crate::residency::on() && crate::residency::critical_commit() {
             0
         } else if pressure {
             1
@@ -69,10 +68,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
-        _ => SPARE,
+    let Some([budget, used, ..]) = memory else {
+        return SPARE;
+    };
+    if !keep {
+        return SPARE;
     }
+    let ceiling = (u128::from(budget) * 85 / 100) as u64;
+    let headroom = ceiling.saturating_sub(used);
+    let fit = (headroom / 2 / BLOCK) as usize;
+    fit.clamp(SPARE, SPARE_KEPT)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -103,7 +108,15 @@ pub(crate) fn on() -> bool {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        if let Some(n) = std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()) {
+            return n;
+        }
+        // On <= 9 GiB VRAM budgets (8 GB GPUs), holding 12 empty 64 MiB blocks
+        // (768 MiB) starves the texture queue; keep 2 ripe blocks (128 MiB).
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
+        if budget.is_some_and(|b| b <= (9u64 << 30)) { 2 } else { 12 }
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -487,7 +500,10 @@ fn small_placement() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_POOL_SMALL") {
+        Some(v) => v != "0",
+        None => !crate::host::host().is_some_and(|h| crate::indirect::amd(&h.device)),
+    })
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -624,9 +640,21 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+/// The private data a texture in a block carries ([`give_back_with`]).
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was made in a block (and so may lie where another
+/// did): a texture made otherwise, such as a committed one the block
+/// refused or a stand-in the PC upscaler makes, takes no aliasing barrier
+/// (the host refuses a list with one on a committed resource).
+pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a size query; no data is written.
+    unsafe { texture.GetPrivateData(&KEY, &mut size, None).is_ok() }
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -784,9 +812,16 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        const GIB: u64 = 1 << 30;
+        assert_eq!(spares(Some([24 * GIB, 10 * GIB, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([15_300 << 20, 12 * GIB, 0, 0]), true), 5);
+        assert_eq!(spares(Some([15_667 << 20, 12 * GIB, 0, 0]), true), 8);
+        assert_eq!(spares(Some([7424 << 20, 5632 << 20, 0, 0]), true), 5);
+        assert_eq!(spares(Some([24 * GIB, 20 * GIB, 0, 0]), true), 3);
+        assert_eq!(spares(Some([100 * GIB, 85 * GIB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100 * GIB, 95 * GIB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([0, 0, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([24 * GIB, 2 * GIB, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }
 

@@ -2293,8 +2293,30 @@ impl State {
         // 400 MB past its line while the world loaded: run 193).
         let mut since_asked = 0u64;
         if !room {
+            // Reclaim idle VRAM and release stale kept texture views before
+            // refusing new textures (throttled to at most once every 250 ms).
+            static LAST_RECLAIM: AtomicU64 = AtomicU64::new(0);
+            let now = crate::host::now_ms();
+            let prev = LAST_RECLAIM.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 250
+                && LAST_RECLAIM.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            {
+                if crate::descriptor::host::kept_views_yield() {
+                    host.yield_kept_views();
+                }
+                crate::shadow::let_go_idle();
+                crate::resource::let_go_idle();
+                crate::pool::room(memory);
+                let fresh = crate::host::host().and_then(|h| h.video_memory());
+                room = crate::resource::room(fresh);
+            }
+        }
+        if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
+        }
+        if crate::descriptor::host::kept_views_yield() {
+            crate::descriptor::host::KEEPING_NOW.store(host.keeping_now() as u64, Ordering::Relaxed);
         }
         let mut refused = 0;
         // Room again: the slots held back while the card was full are due

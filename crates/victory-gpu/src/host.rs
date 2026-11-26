@@ -3865,10 +3865,11 @@ fn late_line(frames: f64) {
     if relay() {
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
-            "the relay per frame (VICTORY_RELAY=1): {:.1} flights landed in {:.1} landings by the thread that copies back, \
+            "the relay per frame (VICTORY_RELAY={}): {:.1} flights landed in {:.1} landings by the thread that copies back, \
              beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
              fetches of card copies' pieces, and was {:.1} ms landing in all (the frame line's \"copying back\" is its time; \
              \"settles\" above are waits of other threads for it)",
+            if relay_exact() { 2 } else { 1 },
             r[1],
             r[0],
             r[2] / 1000.0,
@@ -9452,8 +9453,12 @@ impl Meter {
                 return;
             }
                 tracing::info!(
-                    "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
-                    crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
+                    "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made); \
+                     slots showing an older texture now {}, made null for want of room so far {} (VICTORY_KEPT_VIEWS_YIELD: {})",
+                    crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed),
+                    crate::descriptor::host::KEEPING_NOW.load(Ordering::Relaxed),
+                    crate::descriptor::host::KEPT_YIELDED.load(Ordering::Relaxed),
+                    if crate::descriptor::host::kept_views_yield() { "on" } else { "off" }
                 );
                 crate::tiles::status();
                 {
