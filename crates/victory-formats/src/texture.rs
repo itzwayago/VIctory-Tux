@@ -1527,4 +1527,97 @@ mod tests {
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
     }
+
+    #[test]
+    fn packed_linear_and_wide_runs_round_trip() {
+        let cases = [
+            // Packed linear (hits single-copy slice fast path when row_pitch == bytes)
+            (desc(64, 32, 1, 4, Swizzle::LINEAR), 64 * 4, 0),
+            (desc(128, 16, 2, 16, Swizzle::LINEAR), 128 * 16, 0),
+            // 3D packed linear
+            (
+                Desc {
+                    dimension: Dimension::Tex3d,
+                    depth: 4,
+                    ..desc(64, 8, 1, 4, Swizzle::LINEAR)
+                },
+                64 * 4,
+                64 * 4 * 8,
+            ),
+            // Tiled layouts that hit 64B and 256B contiguous runs (BC7/RGBA32/R8)
+            (desc(128, 64, 3, 16, Swizzle::SW_64KB_S), 128 * 16, 0),
+            (desc(128, 64, 3, 16, Swizzle::SW_64KB_D), 128 * 16, 0),
+            (desc(128, 64, 3, 4, Swizzle::SW_64KB_D), 128 * 4, 0),
+            (desc(128, 64, 3, 8, Swizzle::SW_4KB_D), 128 * 8, 0),
+            (desc(256, 32, 2, 1, Swizzle::SW_256B_D), 256, 0),
+            // Non-power-of-two width (partial last run)
+            (desc(133, 29, 2, 16, Swizzle::SW_64KB_D), 133 * 16, 0),
+            (desc(77, 19, 2, 4, Swizzle::SW_64KB_S), 77 * 4, 0),
+        ];
+        for (d, base_row_pitch, base_depth_pitch) in cases {
+            let l = Layout::new(&d).unwrap();
+            let bpe = d.element_bytes as usize;
+            let mut tiled = vec![0x5Au8; l.size as usize];
+            for mip in 0..d.mips {
+                let m = &l.mips[mip as usize];
+                let row_pitch = if mip == 0 {
+                    base_row_pitch
+                } else {
+                    m.width as usize * bpe
+                };
+                let slice_bytes = m.height as usize * row_pitch;
+                let depth_pitch = if m.depth > 1 {
+                    if mip == 0 && base_depth_pitch >= slice_bytes {
+                        base_depth_pitch
+                    } else {
+                        slice_bytes
+                    }
+                } else {
+                    0
+                };
+                let linear_len = if m.depth > 1 {
+                    m.depth as usize * depth_pitch
+                } else {
+                    slice_bytes
+                };
+                let mut src = vec![0u8; linear_len];
+                for (idx, b) in src.iter_mut().enumerate() {
+                    *b = ((idx as u32).wrapping_mul(37) ^ (mip * 13) ^ 0xA5) as u8;
+                }
+                l.tile(&mut tiled, mip, 0, &src, row_pitch, depth_pitch)
+                    .unwrap();
+                // Verify every element byte against Layout::offset.
+                for z in 0..m.depth {
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let toff = l.offset(mip, x, y, z).unwrap() as usize;
+                            let loff =
+                                z as usize * depth_pitch + y as usize * row_pitch + x as usize * bpe;
+                            assert_eq!(
+                                &tiled[toff..toff + bpe],
+                                &src[loff..loff + bpe],
+                                "tile mismatch swizzle={:?} mip={mip} ({x},{y},{z})",
+                                d.swizzle
+                            );
+                        }
+                    }
+                }
+                let mut back = vec![0xCCu8; linear_len];
+                l.detile(&tiled, mip, 0, &mut back, row_pitch, depth_pitch)
+                    .unwrap();
+                for z in 0..m.depth {
+                    for y in 0..m.height {
+                        let loff = z as usize * depth_pitch + y as usize * row_pitch;
+                        let row_bytes = m.width as usize * bpe;
+                        assert_eq!(
+                            &back[loff..loff + row_bytes],
+                            &src[loff..loff + row_bytes],
+                            "detile mismatch swizzle={:?} mip={mip} y={y} z={z}",
+                            d.swizzle
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

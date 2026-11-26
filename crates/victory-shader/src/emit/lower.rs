@@ -2339,22 +2339,14 @@ impl<'a> Lower<'a> {
                                 }
                             }
                         }
-                        // D3D12 caps thread-group shared memory at 32 KiB (8,192 dwords).
-                        const MAX_LDS_DWORDS: u32 = 8192;
-                        let exchange_dwords = if crosses && group > 32 && !LOCAL_WAVES.get() {
-                            2 * group.div_ceil(64)
-                        } else {
-                            0
-                        };
-                        if lds_ok && s.lds_dwords.saturating_add(exchange_dwords) <= MAX_LDS_DWORDS {
+                        if lds_ok {
                             wave = 32;
                             split_lds = s.lds_dwords > 0 && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
-                                // (none needed for a single host wave or local-wave mode)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += exchange_dwords;
+                                s.lds_dwords += 2 * group.div_ceil(64);
                             }
                         }
                         // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
@@ -2367,19 +2359,13 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`):
-                // a dword past the program's LDS, or slot 0 when TGSM is already at D3D12's 32 KiB
-                // cap (`wave_base` syncs the group before the program runs)
-                const MAX_LDS_DWORDS: u32 = 8192;
-                let slot = if s.lds_dwords < MAX_LDS_DWORDS { s.lds_dwords } else { 0 };
-                s.lds_dwords = s.lds_dwords.max(slot + 1);
-                halves = Some(slot);
+                // console threads go to host waves in the order the waves take them (`wave_base`)
+                halves = Some(s.lds_dwords);
+                s.lds_dwords += 1;
             } else if console_lanes && group > wave && ticket_on() {
                 // the flat id rounded down is not a host wave's base on every host
-                const MAX_LDS_DWORDS: u32 = 8192;
-                let slot = if s.lds_dwords < MAX_LDS_DWORDS { s.lds_dwords } else { 0 };
-                s.lds_dwords = s.lds_dwords.max(slot + 1);
-                ticket = Some(slot);
+                ticket = Some(s.lds_dwords);
+                s.lds_dwords += 1;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);

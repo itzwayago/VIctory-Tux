@@ -1281,15 +1281,6 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
-/// [`HostList::read_copies`]: cached `(generation, copy)` per title texture,
-/// plus superseded copies kept alive until list reset.
-#[derive(Default)]
-struct ReadCopies {
-    by_texture:
-        std::collections::HashMap<usize, (u64, std::sync::Arc<crate::resource::HostTexture>)>,
-    before: Vec<std::sync::Arc<crate::resource::HostTexture>>,
-}
-
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
@@ -1312,8 +1303,9 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// Per-list cache of title texture host copies by `(resource, generation)`,
     /// avoiding `Hosted::made` mutex contention and `Arc` refcount churn on
-    /// repeated reads of the same texture within one list. Held until reset.
-    read_copies: Mutex<ReadCopies>,
+    /// repeated reads of the same texture while the list is open. Cleared on close/reset.
+    read_copies:
+        Mutex<std::collections::HashMap<usize, (u64, std::sync::Arc<crate::resource::HostTexture>)>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -6990,6 +6982,9 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        // Recording is finished; release read-cache refs immediately so idle
+        // sweeps can reclaim textures once no list state holds them.
+        self.read_copies.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -7026,7 +7021,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        *self.read_copies.lock().unwrap_or_else(|e| e.into_inner()) = ReadCopies::default();
+        self.read_copies.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7083,18 +7078,16 @@ impl HostList {
             }
         };
         let generation = crate::resource::host_generation(resource);
-        let copies = &mut *copies;
         if generation != 0
-            && let Some((seen, copy)) = copies.by_texture.get(&(resource as usize))
+            && let Some((seen, copy)) = copies.get(&(resource as usize))
             && *seen == generation
         {
             return Some(f(copy));
         }
         let (generation, copy) = crate::resource::host_copy_at(resource)?;
-        let (_, copy) = match copies.by_texture.entry(resource as usize) {
+        let (_, copy) = match copies.entry(resource as usize) {
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let (_, before) = o.insert((generation, copy));
-                copies.before.push(before);
+                o.insert((generation, copy));
                 o.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(v) => v.insert((generation, copy)),

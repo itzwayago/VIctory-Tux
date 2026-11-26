@@ -252,15 +252,16 @@ pub fn rt_miss() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but `WIDE` (447).
+/// - unset: the proven default set (63 = DEAD|FOLD|REUSE|FACTS|LOADS|FIRST).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
-///   says about its condition, 16 one read for one place within a block and
-///   non-aliasing local/shared forwarding, 32 a first-lane read of two host
-///   waves without the round that asks which half has a lane (where every lane
-///   has one), 64 four-dword raw buffer loads, 128 pure loop-invariant code
-///   motion, 256 adjacent and read-after-read redundant barrier elimination.
+///   says about its condition, 16 one read for one place within a block,
+///   32 a first-lane read of two host waves without the round that asks
+///   which half has a lane (where every lane has one), 64 four-dword raw
+///   buffer loads, 128 pure speculatable loop-invariant code motion (opt-in),
+///   256 extended NaN-safe integer/bool folding and canonical compares (opt-in),
+///   512 adjacent covered `dx.op.barrier` elimination (opt-in).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -1273,14 +1274,24 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 447, "all passes except wide loads (64)");
-        assert_eq!(all, 511, "all passes including wide loads, LICM and barriers");
+        assert_eq!(usual, 63, "the proven default passes");
+        assert_eq!(all, 1023, "all passes including wide loads, LICM, FOLD_EXT and BARRIERS");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("63")), 63);
-        assert_eq!(parse_shader_opt(Some("511")), all);
+        assert_eq!(parse_shader_opt(Some("191")), 63 | super::bitcode::opt::LICM);
+        assert_eq!(parse_shader_opt(Some("319")), 63 | super::bitcode::opt::FOLD_EXT);
+        assert_eq!(
+            parse_shader_opt(Some("447")),
+            63 | super::bitcode::opt::LICM | super::bitcode::opt::FOLD_EXT
+        );
+        assert_eq!(
+            parse_shader_opt(Some("959")),
+            63 | super::bitcode::opt::LICM | super::bitcode::opt::FOLD_EXT | super::bitcode::opt::BARRIERS
+        );
+        assert_eq!(parse_shader_opt(Some("1023")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
