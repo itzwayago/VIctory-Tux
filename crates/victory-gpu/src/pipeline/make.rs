@@ -193,11 +193,9 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it),
-/// and every compute pipeline: its first dispatch waits for it, and a frame
-/// that first dispatches hundreds of them (the world's) waited minutes.
+/// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && (p.compute || super::library::wanted_early(&p.key)) {
+    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
@@ -269,6 +267,8 @@ fn wait(p: &Pending, frame: u64) {
         screen_budget()
     } else if compute {
         COMPUTE_BUDGET
+    } else if frame >= 60 && std::env::var_os("VICTORY_PIPELINE_WAIT_MS").is_none() {
+        Duration::from_millis(15)
     } else {
         wait_budget()
     };
