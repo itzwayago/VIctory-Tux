@@ -3010,26 +3010,34 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned), retiring any host resources those slots kept alive so
-    /// released dynamic tables do not pin evicted VRAM/shared memory.
+    /// returned) and wakes any waiters in [`dynamic`].
+    ///
+    /// Note: dynamic slots keep their `self.kept` resource references until
+    /// overwritten (`VICTORY_SLOT_HOLDS=1`) so stray shader heap indexing
+    /// never dereferences a freed GPU VA. Set `VICTORY_RELEASE_KEPT=1` to
+    /// eagerly retire them on release.
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        static RELEASE_KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let release_kept = *RELEASE_KEPT.get_or_init(|| {
+            std::env::var_os("VICTORY_RELEASE_KEPT").is_some_and(|v| v == "1")
+        });
         let mut retired: Vec<ID3D12Resource> = Vec::new();
         let released_any = {
             let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
             let end = (at + n).min(self.dynamic) as usize;
             if (at as usize) < end {
-                // Clear kept resources before marking slots free so no new
-                // allocation can race on the same slot index.
-                for slot_idx in (first as usize)..(self.count as usize + end) {
-                    if let Some(slot) = self.kept.get(slot_idx)
-                        && let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-                    {
-                        retired.push(old);
+                if release_kept {
+                    for slot_idx in (first as usize)..(self.count as usize + end) {
+                        if let Some(slot) = self.kept.get(slot_idx)
+                            && let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            retired.push(old);
+                        }
                     }
                 }
                 let given = guard.1.set(at as usize, end, false) as u32;
@@ -3051,7 +3059,7 @@ impl HostHeap {
             self.released.notify_all();
         }
         for old in retired {
-            crate::host::retire(old);
+            crate::host::retire_resource(old);
         }
     }
 
@@ -3137,6 +3145,15 @@ impl HostHeap {
             null_view(self.at(index));
             self.put(index);
         }
+        self.clear_twin(index);
+        self.keep(index, None);
+    }
+
+    /// Makes slot `index` a null raw buffer view (for a constant buffer slot
+    /// read as raw bytes).
+    pub(crate) fn make_null_buffer(&self, index: u32) {
+        null_buffer_view(self.at(index));
+        self.put(index);
         self.clear_twin(index);
         self.keep(index, None);
     }
@@ -3325,6 +3342,23 @@ impl HostHeap {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
+        if crate::port_cbv::table_raw_in_slot() {
+            // SAFETY: a live buffer that holds the range.
+            let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+            let offset = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o));
+            let bytes = offset.map(|o| u64::from(constant_bytes(size)).min(width - o) & !3).unwrap_or(0);
+            if let Some(offset) = offset
+                && bytes > 0
+                && raw_srv_at(buffer, offset, bytes, self.at(index)).is_some()
+            {
+                self.put(index);
+                self.clear_twin(index);
+                self.keep(index, holds.then(|| buffer.clone()));
+            } else {
+                self.make_null_buffer(index);
+            }
+            return;
+        }
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
@@ -3362,50 +3396,16 @@ impl HostHeap {
         self.keep(index, holds.then(|| buffer.clone()));
     }
 
-    /// Whether this heap has raw twins (`raw_twins` enabled on a 2^22 heap).
-    pub(crate) fn has_raw_twins(&self) -> bool {
-        !self.twins.is_empty()
-    }
-
-    /// On capped 1M heaps without raw twins, binds a 256-byte-aligned in-place
-    /// constant buffer directly as a CBV at `index` with no CPU copy.
-    pub(crate) fn constant_direct_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
-        if !gpu.is_multiple_of(256) {
-            return false;
-        }
-        let Some(host) = host() else { return false };
-        // SAFETY: a live buffer.
-        let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-        let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width) else {
-            return false;
-        };
-        let bytes = constant_bytes(size).min(((width - offset) & !255) as u32);
-        if bytes == 0 {
-            return false;
-        }
-        let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-            BufferLocation: gpu,
-            SizeInBytes: bytes,
-        };
-        // SAFETY: slot in our heap; range lies inside the live buffer.
-        unsafe {
-            host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
-        }
-        self.put(index);
-        self.keep(index, Some(buffer.clone()));
-        true
-    }
-
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
     /// one) show the constant buffer of `size` bytes at `gpu` of `buffer`
     /// (title memory in place) with nothing copied: its raw twin a raw view
     /// of those bytes, which translated shaders read; the slot itself a
     /// constant buffer view of them where that can be (on 256 bytes), else a
-    /// null one. Whether the twin was made (`false`: the caller copies the
-    /// bytes as before).
+    /// null one. With `VICTORY_TABLE_CONSTANTS=1` on a 1M view heap (no raw
+    /// twins), writes the raw SRV directly into the primary slot. Whether the
+    /// raw view was made (`false`: the caller copies the bytes as before).
     pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
         let Some(host) = host() else { return false };
-        let Some(twin) = self.twin(index) else { return false };
         // SAFETY: a live buffer.
         let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
         let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o)) else {
@@ -3415,6 +3415,16 @@ impl HostHeap {
         if bytes == 0 {
             return false;
         }
+        if crate::port_cbv::table_raw_in_slot() {
+            if raw_srv_at(buffer, offset, bytes, self.at(index)).is_none() {
+                return false;
+            }
+            self.put(index);
+            self.clear_twin(index);
+            self.keep(index, Some(buffer.clone()));
+            return true;
+        }
+        let Some(twin) = self.twin(index) else { return false };
         let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -4096,6 +4106,12 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    if let &View::Constant(address, size) = view
+        && crate::port_cbv::table_raw_in_slot()
+    {
+        let (shadow, len) = constant_copy(address, size)?;
+        return Some((shadow, address, len));
+    }
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -4111,6 +4127,50 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     }
     let shadow = crate::shadow::find(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+}
+
+/// The host copy a constant buffer of `size` bytes at title `address` can be
+/// read from in place as a raw SRV (`VICTORY_TABLE_CONSTANTS=1`), and the
+/// byte length covered by the view (`size` clamped to the copy, dword-aligned).
+/// `None` if no host copy holds it or its offset in the copy is not 16-byte aligned.
+pub(crate) fn constant_copy(address: u64, size: u32) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64)> {
+    let shadow = crate::shadow::find(address, u64::from(size).max(1))
+        .or_else(|| crate::shadow::find(address, 1))?;
+    shadow.offset_in(address)?;
+    let offset = shadow.offset(address);
+    let len = u64::from(size).min(shadow.left(address)) & !3;
+    (len > 0 && crate::port_cbv::raw_ok(offset)).then_some((shadow, len))
+}
+
+/// Creates a raw `R32_TYPELESS` buffer SRV of `len` bytes starting at `offset`
+/// (16-byte aligned) in `buffer` at descriptor handle `at`.
+fn raw_srv_at(buffer: &ID3D12Resource, offset: u64, len: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<()> {
+    let host = host()?;
+    let count = u32::try_from(len / 4).ok()?;
+    if count == 0 || !crate::port_cbv::raw_ok(offset) {
+        return None;
+    }
+    // SAFETY: a live buffer.
+    let width = unsafe { buffer.GetDesc() }.Width;
+    if offset >= width || len > width - offset {
+        return None;
+    }
+    let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: offset / 4,
+                NumElements: count,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
+    // SAFETY: a live buffer and a slot of our heap; the range lies inside the buffer.
+    unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), at) };
+    Some(())
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -4695,6 +4755,12 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            if crate::port_cbv::table_raw_in_slot() {
+                let (shadow, len) = constant_copy(address, size)?;
+                raw_srv_at(&shadow.buffer, shadow.offset(address), len, at)?;
+                crate::port_cbv::twinned();
+                return Some(Some(shadow.buffer.clone()));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
@@ -5335,6 +5401,9 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
+            if crate::port_cbv::table_raw_in_slot() {
+                return null_buffer_view(at);
+            }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
             // SAFETY: a slot of our heap; a zero location makes a null view.
             return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };

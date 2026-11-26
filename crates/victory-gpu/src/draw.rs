@@ -2131,7 +2131,7 @@ impl State {
 
         static LOADING_DRAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static PASS_BYTES_OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let loading_drain = *LOADING_DRAIN.get_or_init(|| std::env::var_os("VICTORY_LOADING_DRAIN").is_none_or(|v| v != "0"));
+        let loading_drain = *LOADING_DRAIN.get_or_init(|| std::env::var_os("VICTORY_LOADING_DRAIN").is_some_and(|v| v == "1"));
         let pass_bytes_override = *PASS_BYTES_OVERRIDE.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_PASS_MB")
                 .ok()
@@ -2960,6 +2960,12 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.after_dispatch(list, p);
+    }
+
+    /// What follows a dispatch of `p`, direct or indirect: the stand-in for
+    /// the indirect light and the light probe.
+    fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -2975,27 +2981,34 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
-        let at = match role {
-            Role::Resolve => LIGHT,
-            Role::Radiance => RADIANCE,
-            Role::Air => AIR,
+        let image = match role {
+            Role::Resolve => entry(ResourceType::Uav, LIGHT),
+            Role::Radiance => entry(ResourceType::Uav, RADIANCE),
+            Role::Air => entry(ResourceType::Uav, AIR),
+            Role::Reflect => REFLECTIONS.iter().find_map(|&at| {
+                entry(ResourceType::Uav, at).filter(|(d, _)| {
+                    d.Format.0 == 42 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                })
+            }),
         };
-        let image = entry(ResourceType::Uav, at);
         let depth = match role {
             Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Reflect => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = match role {
+            Role::Resolve | Role::Reflect => 42,
+            Role::Radiance | Role::Air => 26,
+        };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
@@ -3476,6 +3489,11 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
+            if crate::port_cbv::table_raw_in_slot()
+                && let View::Constant(_, size) = view
+            {
+                crate::port_cbv::in_place(size);
+            }
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
@@ -3513,16 +3531,33 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let table_raw = crate::port_cbv::table_raw_in_slot() && crate::port_cbv::in_place_on();
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
+            let root_table = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => Some(table),
+                _ => None,
+            };
+            let cbv_needs_copy = group.has_cbv
+                && (!table_raw
+                    || !group.indexed.is_empty()
+                    || root_table.is_none_or(|table| {
+                        group.entries.iter().any(|u| {
+                            u.kind == ResourceType::Cbv
+                                && !matches!(
+                                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4),
+                                    Some(View::Constant(address, size))
+                                        if crate::descriptor::host::constant_copy(address, size).is_some()
+                                )
+                        })
+                    }));
+            let needs_snapshot = cbv_needs_copy
+                || root_table.is_some_and(|table| {
+                    self.heap_of(table).is_some_and(|heap| {
                         heap.host()
                             .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
-                    _ => false,
-                };
+                    })
+                });
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -3647,7 +3682,7 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                for u in entries.iter().filter(|u| table_raw || u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
@@ -3758,15 +3793,21 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        // Renderer port 5: title memory in place is the
-                        // card's to read where it is; nothing is copied.
+                        // Renderer port 5 / table_constants: title memory in place
+                        // (or any 16-byte-aligned shadow copy with TABLE_CONSTANTS=1)
+                        // is read by the card directly via a raw SRV; nothing is copied.
                         if crate::port_cbv::in_place_on() {
-                            match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
+                            let found = if table_raw {
+                                crate::descriptor::host::constant_copy(address, size).map(|(s, _)| s)
+                            } else {
+                                crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place())
+                            };
+                            match found {
                                 Some(shadow) => {
-                                    let gpu = shadow.gpu(address);
-                                    if host.constant_raw_at(index, &shadow.buffer, gpu, size)
-                                        || (!host.has_raw_twins() && host.constant_direct_at(index, &shadow.buffer, gpu, size))
-                                    {
+                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                        if table_raw && !shadow.in_place() {
+                                            readable(list, ResourceType::Cbv, &View::Constant(address, size));
+                                        }
                                         crate::port_cbv::in_place(size);
                                         continue;
                                     }
@@ -3776,7 +3817,11 @@ impl State {
                             }
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                            if crate::port_cbv::table_raw_in_slot() {
+                                host.make_null_buffer(index);
+                            } else {
+                                host.make_null(index);
+                            }
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
@@ -3809,7 +3854,13 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        if crate::port_cbv::table_raw_in_slot()
+                            && used.is_some_and(|u| u.kind == ResourceType::Cbv)
+                        {
+                            host.make_null_buffer(index);
+                        } else {
+                            host.make_null(index);
+                        }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
@@ -4332,6 +4383,7 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.after_dispatch(list, p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

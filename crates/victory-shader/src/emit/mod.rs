@@ -123,7 +123,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    constants_raw, raw_views, set_raw_views, set_view_heap_limit, table_constants, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -2510,6 +2510,33 @@ mod tests {
         };
         let (before, after) = (lowered(false), lowered(true));
         assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        let table_raw = {
+            super::shader::CONSTANTS_RAW_HERE.set(Some(false));
+            super::shader::TABLE_CONSTANTS_HERE.set(Some(true));
+            super::shader::RAW_VIEWS_HERE.set(Some(0));
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::shader::CONSTANTS_RAW_HERE.set(None);
+            super::shader::TABLE_CONSTANTS_HERE.set(None);
+            super::shader::RAW_VIEWS_HERE.set(None);
+            l
+        };
+        assert_ne!(before.dxil, table_raw.dxil, "VICTORY_TABLE_CONSTANTS lowers table CBVs to raw loads");
+        assert_ne!(after.dxil, table_raw.dxil, "VICTORY_TABLE_CONSTANTS uses primary slot without raw twins");
         let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
         let other: Vec<u32> = vec![0xdead_beef; 64];
         let s0 = 8u32;

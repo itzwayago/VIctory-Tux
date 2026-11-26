@@ -7022,9 +7022,10 @@ impl<'a> Lower<'a> {
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
-            // (Renderer port 5: the twin of a constant buffer's slot is a
-            // raw view of its bytes, read as one.)
-            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
+            // (Renderer port 5 / table_constants: a constant buffer's slot or
+            // its raw twin holds a raw view of its bytes, read as one.)
+            let as_raw = (super::shader::constants_raw() && super::shader::raw_views() != 0)
+                || super::shader::table_constants();
             let h = if as_raw {
                 self.handle(site, src, false, (11, 0))?
             } else {
@@ -7624,11 +7625,13 @@ impl<'a> Lower<'a> {
     /// Anything else (a descriptor built otherwise, or chosen between kinds of
     /// parameter) stays a constant buffer.
     fn constants_raw(&mut self, site: Site, src: &Source) -> Result<Option<V>, Why> {
-        if !super::shader::constants_raw() {
+        let port_cbv = super::shader::constants_raw();
+        let table_cbv = super::shader::table_constants();
+        if !port_cbv && !table_cbv {
             return Ok(None);
         }
         if let Source::Built { address, .. } = src {
-            if self.root_copy.is_some() {
+            if !port_cbv || self.root_copy.is_some() {
                 return Ok(None);
             }
             let Some(&rp) = self.x.native.layout.get(address.param) else {
@@ -7640,7 +7643,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(None);
         }
-        if super::shader::raw_views() == 0 {
+        if super::shader::raw_views() == 0 && !table_cbv {
             return Ok(None);
         }
         let x = self.x;
@@ -7655,7 +7658,8 @@ impl<'a> Lower<'a> {
         if !through_heap {
             return Ok(None);
         }
-        // (Raw, so `raw_twin` gives the twin's index.)
+        // (Raw: `raw_twin` shifts to the twin when `raw_views() != 0`; with
+        // `table_constants()` on a 1M heap, the main slot itself holds the raw SRV.)
         Ok(Some(self.handle(site, src, false, (11, 0))?))
     }
 

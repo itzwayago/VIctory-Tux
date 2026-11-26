@@ -37,13 +37,20 @@ pub(crate) fn on() -> bool {
     victory_shader::emit::constants_raw()
 }
 
+/// Whether table and heap constant buffers are stored as raw SRVs directly in
+/// their primary descriptor slot (`VICTORY_TABLE_CONSTANTS=1` on heaps without
+/// raw twins, i.e. 1M view heaps).
+pub(crate) fn table_raw_in_slot() -> bool {
+    victory_shader::emit::table_constants() && victory_shader::emit::raw_views() == 0
+}
+
 /// Whether a table's constant buffer in title memory in place is given to the
 /// card where it is (on with the port; `VICTORY_PORT_CBV_PLACE=0`: copied as
-/// before, and read through the raw twin all the same). With
+/// before, and read through the raw view all the same). With
 /// `VICTORY_AB=<s>,VICTORY_PORT_CBV_PLACE` (diagnostics builds) on and off
 /// while the title runs: both sides measured in one run.
 pub(crate) fn in_place_on() -> bool {
-    on() && crate::toggled!("VICTORY_PORT_CBV_PLACE")
+    (on() || victory_shader::emit::table_constants()) && crate::toggled!("VICTORY_PORT_CBV_PLACE")
 }
 
 /// Since the last line: tables' constant buffers given in place, their bytes;
@@ -76,13 +83,15 @@ pub(crate) fn raw_ok(gpu: u64) -> bool {
 
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
-    if !on() {
+    if !on() && !victory_shader::emit::table_constants() {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
     tracing::info!(
-        "renderer port 5 (VICTORY_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
-         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers with a raw twin",
+        "renderer port 5 (PORT_CBV={}, TABLE_CONSTANTS={}) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \
+         no step at submission); copied as before: {:.0} not in place, {:.0} not on 16 bytes; {:.0} title slots' constant buffers as raw views",
+        u8::from(on()),
+        u8::from(victory_shader::emit::table_constants()),
         s[0],
         s[1] / 1024.0,
         s[2],

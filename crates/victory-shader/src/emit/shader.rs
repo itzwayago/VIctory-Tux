@@ -197,6 +197,8 @@ pub fn set_raw_views(first: u32) {
 thread_local! {
     /// For a test's thread alone: [`constants_raw`].
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`table_constants`].
+    pub(crate) static TABLE_CONSTANTS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
@@ -212,6 +214,21 @@ pub fn constants_raw() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Table and heap constant buffers read as raw views directly in their main heap slot
+/// (`VICTORY_TABLE_CONSTANTS=1`; off by default). Unlike [`constants_raw`] on 4M heaps,
+/// this works on GPUs capped at 1M shader-visible views (`raw_views() == 0`), where
+/// raw twins do not exist: every constant buffer view in the heap is created as a raw SRV
+/// in its primary slot instead of a CBV, avoiding per-draw copies on 16-byte aligned data.
+/// Part of the translation: the shader cache keys on the switch when enabled.
+pub fn table_constants() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TABLE_CONSTANTS_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
