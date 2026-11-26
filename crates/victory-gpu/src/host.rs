@@ -233,7 +233,13 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
 /// lay in a texture made in the same tenth of a second, in a new block).
 fn wait_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
+    // Under Wine/vkd3d-proton, Vulkan binds GPU virtual addresses synchronously
+    // on resource/heap creation, so waiting via dummy COPY queue fences only
+    // stalls the pipeline (~25-35 ms/frame on 200+ dynamic buffer creations).
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_WAIT_RESIDENT") {
+        Some(v) => v != "0",
+        None => !crate::wine::on_wine(),
+    })
 }
 
 /// The flag memory is made with that [`resident`] waits for.

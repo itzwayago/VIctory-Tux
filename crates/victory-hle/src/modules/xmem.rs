@@ -180,6 +180,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    if !at.is_null() && (placeholder || kind & MEM_RESERVE_PLACEHOLDER != 0) {
+        victory_gpu::title_placeholder_reserved(at as usize, size);
+    }
     // (the title asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
