@@ -345,10 +345,17 @@ struct Lower<'a> {
     fence_only: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
-    /// Per-block tracking for `VICTORY_SPLIT_LDS_OPT=1`: whether an LDS read or
+    /// Per-block tracking for `VICTORY_SPLIT_LDS_OPT`: whether an LDS read or
     /// write may have run since the last group barrier in the current block.
     lds_read: bool,
     lds_write: bool,
+    /// Inter-block `(may_have_unmet_read, may_have_unmet_write)` at entry to
+    /// each IR block (`VICTORY_SPLIT_LDS_OPT=2`).
+    lds_entry: Vec<(bool, bool)>,
+    /// Per-block UAV write reachability before block entry and UAV read
+    /// reachability after block exit (`VICTORY_SPLIT_LDS_OPT=2`).
+    uav_w_in: Vec<bool>,
+    uav_r_out: Vec<bool>,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
@@ -1137,6 +1144,169 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
         return Err((0, MIXED));
     }
     pass(&mut kind, &mut firsts, true)
+}
+
+/// Whether `inst` can write device memory (UAV buffer/image/global store or atomic).
+fn is_uav_write(inst: &Inst) -> bool {
+    let name = inst.name();
+    matches!(inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. })
+        && (name.contains("store") || name.contains("atomic"))
+}
+
+/// Whether `inst` can read device memory written by another thread in the group.
+fn is_uav_read(inst: &Inst) -> bool {
+    let name = inst.name();
+    (matches!(inst.fields, Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. })
+        && (name.contains("load")
+            || name.contains("atomic")
+            || name.starts_with("image_sample")
+            || name.starts_with("image_gather")))
+        || (matches!(inst.fields, Fields::Smem { .. }) && name.starts_with("s_buffer_load"))
+}
+
+/// Inter-block `(may_have_unmet_read, may_have_unmet_write)` at entry to each
+/// IR block for `split_lds` (`VICTORY_SPLIT_LDS_OPT=2`).
+fn lds_entry_states(
+    p: &Program,
+    st: &Structured,
+    lds_meet: Option<&(Vec<bool>, Vec<(bool, bool)>)>,
+    no_barrier: &HashSet<usize>,
+    fence_only: &HashSet<usize>,
+) -> Vec<(bool, bool)> {
+    let n = p.blocks.len().min(st.exits.len());
+    if st.exits.iter().take(n).any(|e| matches!(e, LaneExit::Indirect)) {
+        return vec![(true, true); n];
+    }
+    let waits_barrier = |b: usize| match super::group_sync() {
+        0 => false,
+        1 => !fence_only.contains(&b),
+        _ => true,
+    };
+    let is_ds = |inst: &Inst| {
+        matches!(inst.fields, Fields::Ds { .. })
+            && !(inst.name().starts_with("ds_swizzle") || inst.name().contains("permute"))
+    };
+    let all_block = |b: usize| lds_meet.is_none_or(|(all, _)| all.get(b).copied().unwrap_or(false));
+    let meet_in = |b: usize| lds_meet.is_some_and(|(_, m)| m.get(b).copied().unwrap_or((false, false)).0);
+    let meet_out = |b: usize| lds_meet.is_some_and(|(_, m)| m.get(b).copied().unwrap_or((false, false)).1);
+    let mut in_state = vec![(false, false); n];
+    let mut out_state = vec![(false, false); n];
+    for _ in 0..(n * 4 + 8) {
+        let mut changed = false;
+        for b in 0..n {
+            let (mut r, mut w) = if b == 0 || meet_in(b) {
+                (false, false)
+            } else {
+                in_state[b]
+            };
+            if all_block(b) {
+                for inst in &p.blocks[b].insts {
+                    if is_ds(inst) {
+                        let is_read = inst.name().starts_with("ds_read");
+                        if (is_read && w) || (!is_read && (r || w)) {
+                            r = false;
+                            w = false;
+                        }
+                        if is_read {
+                            r = true;
+                        } else {
+                            w = true;
+                        }
+                    } else if inst.name() == "s_barrier" && !no_barrier.contains(&b) && waits_barrier(b) {
+                        r = false;
+                        w = false;
+                    }
+                }
+            }
+            if meet_out(b) {
+                r = false;
+                w = false;
+            }
+            if (r, w) != out_state[b] {
+                out_state[b] = (r, w);
+                changed = true;
+            }
+            let succs: [Option<usize>; 2] = match st.exits[b] {
+                LaneExit::Jump(t) => [Some(t), None],
+                LaneExit::Branch { taken, not_taken, .. } => [Some(taken), Some(not_taken)],
+                LaneExit::End | LaneExit::Indirect => [None, None],
+            };
+            for t in succs.into_iter().flatten() {
+                if t < n && t != 0 && !meet_in(t) {
+                    let next = (in_state[t].0 || r, in_state[t].1 || w);
+                    if next != in_state[t] {
+                        in_state[t] = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    in_state
+}
+
+/// Forward UAV-write reachability at block entry (`uav_w_in`) and backward
+/// UAV-read reachability at block exit (`uav_r_out`) for exact `s_barrier`
+/// `DEVICE_MEMORY_FENCE` emission (`VICTORY_SPLIT_LDS_OPT=2`).
+fn uav_barrier_reach(p: &Program, st: &Structured) -> (Vec<bool>, Vec<bool>) {
+    let n = p.blocks.len().min(st.exits.len());
+    if st.exits.iter().take(n).any(|e| matches!(e, LaneExit::Indirect)) {
+        return (vec![true; n], vec![true; n]);
+    }
+    let has_w: Vec<bool> = (0..n).map(|b| p.blocks[b].insts.iter().any(is_uav_write)).collect();
+    let has_r: Vec<bool> = (0..n).map(|b| p.blocks[b].insts.iter().any(is_uav_read)).collect();
+    let mut w_in = vec![false; n];
+    for _ in 0..(n * 2 + 4) {
+        let mut changed = false;
+        for b in 0..n {
+            let w_out = w_in[b] || has_w[b];
+            if !w_out {
+                continue;
+            }
+            let succs: [Option<usize>; 2] = match st.exits[b] {
+                LaneExit::Jump(t) => [Some(t), None],
+                LaneExit::Branch { taken, not_taken, .. } => [Some(taken), Some(not_taken)],
+                LaneExit::End | LaneExit::Indirect => [None, None],
+            };
+            for t in succs.into_iter().flatten() {
+                if t < n && !w_in[t] {
+                    w_in[t] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut r_out = vec![false; n];
+    for _ in 0..(n * 2 + 4) {
+        let mut changed = false;
+        for b in 0..n {
+            let succs: [Option<usize>; 2] = match st.exits[b] {
+                LaneExit::Jump(t) => [Some(t), None],
+                LaneExit::Branch { taken, not_taken, .. } => [Some(taken), Some(not_taken)],
+                LaneExit::End | LaneExit::Indirect => [None, None],
+            };
+            let mut next = r_out[b];
+            for t in succs.into_iter().flatten() {
+                if t < n && (has_r[t] || r_out[t]) {
+                    next = true;
+                }
+            }
+            if next != r_out[b] {
+                r_out[b] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (w_in, r_out)
 }
 
 /// The mode of a group barrier the translation adds (host waves meeting):
@@ -2326,6 +2496,27 @@ impl<'a> Lower<'a> {
             split_lds,
             lds_read: false,
             lds_write: false,
+            lds_entry: if split_lds && super::split_lds_opt_mode() >= 2 {
+                lds_entry_states(p, x.st, lds_meet.as_ref(), &no_barrier, &fence_only)
+            } else {
+                Vec::new()
+            },
+            uav_w_in: if super::split_lds_opt_mode() >= 2
+                && writes_uavs
+                && insts().any(|i| i.name() == "s_barrier")
+            {
+                uav_barrier_reach(p, x.st).0
+            } else {
+                Vec::new()
+            },
+            uav_r_out: if super::split_lds_opt_mode() >= 2
+                && writes_uavs
+                && insts().any(|i| i.name() == "s_barrier")
+            {
+                uav_barrier_reach(p, x.st).1
+            } else {
+                Vec::new()
+            },
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -3067,6 +3258,8 @@ impl<'a> Lower<'a> {
             } else if b == 0 {
                 self.lds_read = false;
                 self.lds_write = false;
+            } else if super::split_lds_opt_mode() >= 2 && b < self.lds_entry.len() {
+                (self.lds_read, self.lds_write) = self.lds_entry[b];
             } else {
                 self.lds_read = true;
                 self.lds_write = true;
@@ -6328,9 +6521,21 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
-                // fence when the program writes UAVs (the waits before an
-                // s_barrier make those writes visible on the console).
-                let mut mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                // fence when a UAV write can precede this barrier and a UAV
+                // read/atomic can follow it (`VICTORY_SPLIT_LDS_OPT=2`), or
+                // conservatively whenever the program writes UAVs (`<= 1`).
+                let need_uav_fence = if !self.writes_uavs {
+                    false
+                } else if super::split_lds_opt_mode() >= 2 {
+                    let w_before = self.uav_w_in.get(b).copied().unwrap_or(true)
+                        || self.x.p.blocks[b].insts[..i].iter().any(is_uav_write);
+                    let r_after = self.uav_r_out.get(b).copied().unwrap_or(true)
+                        || self.x.p.blocks[b].insts[i + 1..].iter().any(is_uav_read);
+                    w_before && r_after
+                } else {
+                    true
+                };
+                let mut mode = if need_uav_fence { 1 | 2 | 8 } else { 1 | 8 };
                 // Without the wait for the group (bit 0) where not every
                 // lane arrives, or where the switch says so.
                 let waits = match super::group_sync() {

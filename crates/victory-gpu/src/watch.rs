@@ -28,6 +28,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
+
+mod reservation;
+pub(crate) use reservation::line as reservation_line;
 use std::sync::{Condvar, Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -1044,6 +1047,11 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // other threads' askings again (0.5 ms a time, run fills-ab3), and no
     // other asking comes between the two parts.
     let _all = Asking::hold_all();
+    if reservation::enabled() {
+        reservation::ask(ranges);
+        spent.end();
+        return;
+    }
     ask_ahead_held(ranges.iter().copied(), true);
     spent.next("asking: the rest");
     ask_rest(ranges, true);
@@ -2113,6 +2121,9 @@ fn placeholders_freed(at: usize, len: usize) {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     forget_holes(at, len);
+    if reservation::enabled() {
+        ask_once_end();
+    }
     if len == 0 || !known_holes() {
         return;
     }
@@ -3456,6 +3467,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    reservation::completed_write(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -3749,6 +3761,9 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     forget_holes(at, len);
+    if reservation::enabled() {
+        ask_once_end();
+    }
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }

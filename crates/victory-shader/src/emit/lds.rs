@@ -3045,4 +3045,54 @@ mod tests {
         let bar_why = wave_why_reasons(&if_v0_lt_s0(&bar_inner), [64, 1, 1], 1);
         assert!(bar_why.contains(&"a barrier in a lane-branch region"));
     }
+
+    #[test]
+    fn split_lds_opt_mode_2_elides_redundant_interblock_barriers() {
+        let with_mode = |mode: u8, body: &[u32]| {
+            let native = make_cs(body, [64, 1, 1], 1, 16);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
+            let prev_opt = crate::emit::TEST_SPLIT_LDS_OPT.replace(Some(mode));
+            let lowered = lower::lower(&lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            });
+            crate::emit::TEST_SPLIT_LDS_OPT.set(prev_opt);
+            lower::TEST_HOST_WAVE.set(prev_wave);
+            lowered.expect("lower")
+        };
+        // All-lane block 0 writes LDS, hits s_barrier, then jumps to block 1
+        // which performs 4 consecutive ds_read_b32 and stores to UAV.
+        let mut body = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+        body.extend(ds_write_b32(2, 3, 0));
+        body.push(0xBF8A_0000); // s_barrier
+        body.push(0xBF82_0000); // s_branch +0 (creates second IR block)
+        body.extend(ds_read_b32(4, 2, 0));
+        body.extend(ds_read_b32(5, 2, 4));
+        body.extend(ds_read_b32(6, 2, 8));
+        body.extend(ds_read_b32(7, 2, 12));
+        body.extend(store_uav(4));
+        let m0 = with_mode(0, &body);
+        let m1 = with_mode(1, &body);
+        let m2 = with_mode(2, &body);
+        assert_eq!(m0.wave_size, Some(32));
+        assert_eq!(m1.wave_size, Some(32));
+        assert_eq!(m2.wave_size, Some(32));
+        let b0 = m0.dxil.len();
+        let b1 = m1.dxil.len();
+        let b2 = m2.dxil.len();
+        assert!(b1 < b0, "mode 1 ({b1}) should emit fewer barriers than mode 0 ({b0})");
+        assert!(b2 <= b1, "mode 2 ({b2}) should be at least as compact as mode 1 ({b1})");
+        assert_ne!(m1.dxil, m2.dxil, "mode 2 should change emitted barriers (inter-block + exact UAV fence)");
+    }
 }

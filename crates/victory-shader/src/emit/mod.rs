@@ -186,13 +186,34 @@ pub fn group_sync() -> u8 {
     })
 }
 
-/// Elide provably redundant `split_lds` group barriers within an all-lane block
-/// (consecutive `ds_read`s without an intervening write, and the first LDS
-/// access immediately after a group barrier or block-entry meeting;
-/// `VICTORY_SPLIT_LDS_OPT=1`, opt-in so cached translations keep their key).
+#[cfg(test)]
+thread_local! {
+    static TEST_SPLIT_LDS_OPT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Level of `split_lds` / `s_barrier` barrier optimization (`VICTORY_SPLIT_LDS_OPT`):
+/// - `0` (default): emit a group barrier before every all-lane LDS access and a
+///   device-memory fence on every `s_barrier` in shaders that write UAVs.
+/// - `1`: intra-block elision of redundant RAR and post-barrier `split_lds` barriers.
+/// - `2`: inter-block CFG dataflow for `split_lds` + exact per-barrier UAV fence
+///   (`DEVICE_MEMORY_FENCE` on `s_barrier` only when a UAV write can precede it
+///   and a UAV read/atomic can follow it).
+pub fn split_lds_opt_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(m) = TEST_SPLIT_LDS_OPT.get() {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SPLIT_LDS_OPT").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether `VICTORY_SPLIT_LDS_OPT` is enabled (`>= 1`).
 pub fn split_lds_opt() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_LDS_OPT").is_some_and(|v| v == "1"))
+    split_lds_opt_mode() > 0
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
