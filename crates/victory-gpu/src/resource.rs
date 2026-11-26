@@ -1223,6 +1223,10 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Changes with every write of `made` (created, replaced, evicted); 0 until
+    /// first written. Lists cache `(generation, Arc<HostTexture>)` to avoid
+    /// locking `made` on repeated reads of the same texture.
+    generation: std::sync::atomic::AtomicU64,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1410,6 +1414,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        r.host.bump_generation();
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1626,10 +1631,30 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+/// Generations handed out whenever [`Hosted::made`] changes; starts at 1 so
+/// a freshly created resource (`generation == 0`) never matches a cached entry.
+#[cfg(windows)]
+static HOST_GENERATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+impl Hosted {
+    fn bump_generation(&self) -> u64 {
+        let g = HOST_GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.generation.store(g, std::sync::atomic::Ordering::Release);
+        g
+    }
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_at(this, make).map(|(_, made)| made)
+}
+
+/// [`hosted`] along with the generation at which `made` was read under its lock.
+#[cfg(windows)]
+fn hosted_at(this: This, make: bool) -> Option<(u64, Made)> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1747,6 +1772,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        r.host.bump_generation();
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -1755,7 +1781,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
-    made.clone()
+    let generation = r.host.generation.load(Relaxed);
+    made.clone().map(|m| (generation, m))
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2259,7 +2286,11 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
-                made.take()
+                let taken = made.take();
+                if taken.is_some() {
+                    r.host.bump_generation();
+                }
+                taken
             } else {
                 None
             }
@@ -2553,6 +2584,27 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// [`host_copy`] with the generation at which `this`'s host copy was read.
+#[cfg(windows)]
+pub(crate) fn host_copy_at(this: This) -> Option<(u64, std::sync::Arc<HostTexture>)> {
+    if this.is_null() {
+        return None;
+    }
+    hosted_at(this, true).map(|(generation, made)| (generation, made.0))
+}
+
+/// Current generation of `this`'s host copy (0 if null or not yet created).
+#[cfg(windows)]
+pub(crate) fn host_generation(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    resource(this)
+        .host
+        .generation
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// A title texture's host copy if it is made; not made here.
 #[cfg(windows)]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -2839,6 +2891,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            generation: std::sync::atomic::AtomicU64::new(0),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.

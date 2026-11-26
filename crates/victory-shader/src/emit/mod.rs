@@ -191,13 +191,9 @@ thread_local! {
     static TEST_SPLIT_LDS_OPT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-/// Level of `split_lds` / `s_barrier` barrier optimization (`VICTORY_SPLIT_LDS_OPT`):
-/// - `0` (default): emit a group barrier before every all-lane LDS access and a
-///   device-memory fence on every `s_barrier` in shaders that write UAVs.
+/// Level of `split_lds` barrier optimization (`VICTORY_SPLIT_LDS_OPT`):
+/// - `0` (default): emit a group barrier before every all-lane LDS access.
 /// - `1`: intra-block elision of redundant RAR and post-barrier `split_lds` barriers.
-/// - `2`: inter-block CFG dataflow for `split_lds` + exact per-barrier UAV fence
-///   (`DEVICE_MEMORY_FENCE` on `s_barrier` only when a UAV write can precede it
-///   and a UAV read/atomic can follow it).
 pub fn split_lds_opt_mode() -> u8 {
     #[cfg(test)]
     if let Some(m) = TEST_SPLIT_LDS_OPT.get() {
@@ -205,8 +201,7 @@ pub fn split_lds_opt_mode() -> u8 {
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_SPLIT_LDS_OPT").ok().as_deref().map(str::trim) {
-        Some("1") => 1,
-        Some("2") => 2,
+        Some("1") | Some("2") => 1,
         _ => 0,
     })
 }
@@ -257,21 +252,46 @@ pub fn rt_miss() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but the last one below (63).
+/// - unset: every pass but `WIDE` (447).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
-///   says about its condition, 16 one read for one place within a block,
-///   32 a first-lane read of two host waves without the round that asks
-///   which half has a lane (where every lane has one).
-///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   says about its condition, 16 one read for one place within a block and
+///   non-aliasing local/shared forwarding, 32 a first-lane read of two host
+///   waves without the round that asks which half has a lane (where every lane
+///   has one), 64 four-dword raw buffer loads, 128 pure loop-invariant code
+///   motion, 256 adjacent and read-after-read redundant barrier elimination.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return passes & bitcode::opt::ALL;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `shader_opt()` overridden to `passes` on the current thread
+/// (tests only; restores the previous override on unwind).
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -1253,12 +1273,14 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(usual, 447, "all passes except wide loads (64)");
+        assert_eq!(all, 511, "all passes including wide loads, LICM and barriers");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("63")), 63);
+        assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

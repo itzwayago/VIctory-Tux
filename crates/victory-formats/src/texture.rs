@@ -708,6 +708,17 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
+        // Fast path for tightly packed linear mips: copy each 2D slice in one call.
+        if linear && row_pitch == bytes && m.pitch as usize * n == bytes {
+            let slice_bytes = bytes * m.height as usize;
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let tiled_slice = (u64::from(s) * self.slice_size + m.offset) as usize;
+                let linear_slice = z as usize * depth_pitch;
+                copy_run::<DETILE>(src, dst, tiled_slice, linear_slice, slice_bytes);
+            }
+            return Ok(());
+        }
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
         let mut runs = Vec::new();
@@ -751,6 +762,12 @@ impl Layout {
                         }
                         Some(32) if tiled_row.is_multiple_of(32) => {
                             copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                        }
+                        Some(64) if tiled_row.is_multiple_of(64) => {
+                            copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
+                        }
+                        Some(256) if tiled_row.is_multiple_of(256) => {
+                            copy_runs::<256, DETILE>(src, dst, body, tiled_row, linear_row)
                         }
                         _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
                     }

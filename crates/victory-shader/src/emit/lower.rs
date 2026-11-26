@@ -1427,29 +1427,54 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
     // per region: LDS reads, LDS writes
     let mut reads = vec![false; n];
     let mut writes = vec![false; n];
+    let lds_op = |i: &crate::ir::Inst| {
+        let name = i.name();
+        (matches!(i.fields, Fields::Ds { .. })
+            && !name.starts_with("ds_swizzle")
+            && !name.contains("permute"))
+        .then_some(name)
+    };
     for (b, block) in p.blocks.iter().enumerate().take(n) {
         if all[b] {
             continue;
         }
         let r = find(&mut region, b);
-        for i in &block.insts {
-            let name = i.name();
-            if !matches!(i.fields, Fields::Ds { .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
-                continue;
-            }
+        for name in block.insts.iter().filter_map(lds_op) {
             if name.starts_with("ds_read") {
                 reads[r] = true;
             } else {
                 writes[r] = true;
+                // Only ordinary stores are write-only. An atomic depends on the
+                // previous LDS value even when it has no return register.
+                reads[r] |= !(name.starts_with("ds_write_b") || name.starts_with("ds_write2"));
             }
         }
     }
-    // A region that reads and writes LDS is still taken when it only raises flags
-    // (`lds_flag_region`) or under the loose-LDS fallback (`loose_lds::on`).
+    // A region that reads and writes LDS is still taken when every access is
+    // the same commuting integer reduction with no value returned, when it only
+    // raises flags (`lds_flag_region`), or under the loose-LDS fallback.
     let flags_on = std::env::var_os("VICTORY_LDS_FLAGS").is_none_or(|v| v != "0");
     for r in (0..n).filter(|&r| reads[r] && writes[r]).collect::<Vec<_>>() {
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
-        if !(super::loose_lds::on() || (flags_on && lds_flag_region(p, st, &blocks))) {
+        let mut ops = blocks.iter().flat_map(|&b| p.blocks[b].insts.iter().filter_map(lds_op));
+        let commuting_atomic = ops.next().is_some_and(|op| {
+            matches!(
+                op,
+                "ds_add_u32"
+                    | "ds_sub_u32"
+                    | "ds_and_b32"
+                    | "ds_or_b32"
+                    | "ds_xor_b32"
+                    | "ds_min_i32"
+                    | "ds_max_i32"
+                    | "ds_min_u32"
+                    | "ds_max_u32"
+            ) && ops.all(|next| next == op)
+        });
+        if !(commuting_atomic
+            || super::loose_lds::on()
+            || (flags_on && lds_flag_region(p, st, &blocks)))
+        {
             return None;
         }
     }
@@ -2314,14 +2339,22 @@ impl<'a> Lower<'a> {
                                 }
                             }
                         }
-                        if lds_ok {
+                        // D3D12 caps thread-group shared memory at 32 KiB (8,192 dwords).
+                        const MAX_LDS_DWORDS: u32 = 8192;
+                        let exchange_dwords = if crosses && group > 32 && !LOCAL_WAVES.get() {
+                            2 * group.div_ceil(64)
+                        } else {
+                            0
+                        };
+                        if lds_ok && s.lds_dwords.saturating_add(exchange_dwords) <= MAX_LDS_DWORDS {
                             wave = 32;
                             split_lds = s.lds_dwords > 0 && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
+                                // (none needed for a single host wave or local-wave mode)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                s.lds_dwords += exchange_dwords;
                             }
                         }
                         // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
@@ -2334,13 +2367,19 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                // console threads go to host waves in the order the waves take them (`wave_base`):
+                // a dword past the program's LDS, or slot 0 when TGSM is already at D3D12's 32 KiB
+                // cap (`wave_base` syncs the group before the program runs)
+                const MAX_LDS_DWORDS: u32 = 8192;
+                let slot = if s.lds_dwords < MAX_LDS_DWORDS { s.lds_dwords } else { 0 };
+                s.lds_dwords = s.lds_dwords.max(slot + 1);
+                halves = Some(slot);
             } else if console_lanes && group > wave && ticket_on() {
                 // the flat id rounded down is not a host wave's base on every host
-                ticket = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                const MAX_LDS_DWORDS: u32 = 8192;
+                let slot = if s.lds_dwords < MAX_LDS_DWORDS { s.lds_dwords } else { 0 };
+                s.lds_dwords = s.lds_dwords.max(slot + 1);
+                ticket = Some(slot);
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);

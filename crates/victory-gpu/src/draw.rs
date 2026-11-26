@@ -4994,31 +4994,36 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
-            if !aliased
-                && let Some(t) = crate::resource::host_copy(*resource as This)
-                && t.flags() & 0x7 == 0
-            {
-                // (A texture the title writes: no target, depth or unordered
-                // access, `crate::texture::title_written`.)
-                // Of a texture the title placed, the levels the view shows.
-                let first = match (&placed, view) {
-                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
-                    _ => 0,
+            // Look up the host copy once per texture per list (generation-cached,
+            // no extra mutex locks or GetDesc queries on repeated reads).
+            let _ = list.with_host_copy(*resource as This, |copy| {
+                let flags = copy.flags();
+                if !aliased && flags & 0x7 == 0 {
+                    // (A texture the title writes: no target, depth or unordered
+                    // access, `crate::texture::title_written`.)
+                    // Of a texture the title placed, the levels the view shows.
+                    let first = match (&placed, view) {
+                        (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                        _ => 0,
+                    };
+                    crate::texture::upload_from_copy(list, *resource as This, copy, first);
+                }
+                // A depth texture shaders also write: what they wrote, first.
+                // Only depth textures (flag bit 1) can have a colour twin.
+                if flags & 0x2 != 0 {
+                    list.twin_use(*resource as This, false, false);
+                }
+                // The depth target the draw only tests is read in both ways at
+                // once: both read states, which its preparation asks for too.
+                let (tested, _) = TESTED_DEPTH.get();
+                let state = if tested != 0 && tested == *resource {
+                    TESTED_DEPTH.set((tested, true));
+                    DEPTH_READ | SHADER_RESOURCE
+                } else {
+                    SHADER_RESOURCE
                 };
-                crate::texture::upload_from(list, *resource as This, first);
-            }
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
-            // The depth target the draw only tests is read in both ways at
-            // once: both read states, which its preparation asks for too.
-            let (tested, _) = TESTED_DEPTH.get();
-            let state = if tested != 0 && tested == *resource {
-                TESTED_DEPTH.set((tested, true));
-                DEPTH_READ | SHADER_RESOURCE
-            } else {
-                SHADER_RESOURCE
-            };
-            crate::list::ensure_state(list, *resource as This, state);
+                crate::list::ensure_held_state(list, copy, state);
+            });
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -5040,9 +5045,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
-            if !list.twin_use(*resource as This, true, true) {
-                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
-            }
+            let _ = list.with_host_copy(*resource as This, |copy| {
+                if copy.flags() & 0x2 == 0 || !list.twin_use(*resource as This, true, true) {
+                    crate::list::ensure_held_state(list, copy, UNORDERED_ACCESS);
+                }
+            });
         }
         _ => {}
     }

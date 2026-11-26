@@ -750,14 +750,9 @@ pub(crate) struct Digest(pub(crate) u128);
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = crate::resource::host_written_mark(resource);
-    // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    if host_written {
+    if crate::resource::host_written_mark(resource) {
         return;
     }
-    // Once a list for each first level; not again for one that the list's
-    // upload of larger ones held too.
     if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
         return;
     }
@@ -767,8 +762,38 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
-    ahead::listed(&copy);
-    let Some(staging) = staging(resource, &copy, first) else {
+    upload_from_inner(list, resource, &copy, first);
+}
+
+/// [`upload_from`] for a host copy the caller already holds, skipping an extra
+/// `Hosted::made` lookup on the upload path.
+pub(crate) fn upload_from_copy(
+    list: &HostList,
+    resource: This,
+    copy: &Arc<crate::resource::HostTexture>,
+    first: u32,
+) {
+    let first = if crate::resource::held_only() { first } else { 0 };
+    if crate::resource::host_written_mark(resource) {
+        return;
+    }
+    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+        return;
+    }
+    if !list.first_use(resource as usize) && crate::resource::staged_first(resource) <= first {
+        return;
+    }
+    upload_from_inner(list, resource, copy, first);
+}
+
+fn upload_from_inner(
+    list: &HostList,
+    resource: This,
+    copy: &Arc<crate::resource::HostTexture>,
+    first: u32,
+) {
+    ahead::listed(copy);
+    let Some(staging) = staging(resource, copy, first) else {
         return;
     };
     use std::sync::atomic::Ordering::Relaxed;

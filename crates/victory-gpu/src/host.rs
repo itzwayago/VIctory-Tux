@@ -1281,6 +1281,15 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
+/// [`HostList::read_copies`]: cached `(generation, copy)` per title texture,
+/// plus superseded copies kept alive until list reset.
+#[derive(Default)]
+struct ReadCopies {
+    by_texture:
+        std::collections::HashMap<usize, (u64, std::sync::Arc<crate::resource::HostTexture>)>,
+    before: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
@@ -1301,6 +1310,10 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// Per-list cache of title texture host copies by `(resource, generation)`,
+    /// avoiding `Hosted::made` mutex contention and `Arc` refcount churn on
+    /// repeated reads of the same texture within one list. Held until reset.
+    read_copies: Mutex<ReadCopies>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -4637,6 +4650,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                read_copies: Mutex::default(),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -7012,6 +7026,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.read_copies.lock().unwrap_or_else(|e| e.into_inner()) = ReadCopies::default();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7051,6 +7066,42 @@ impl HostList {
         self.epoch.load(Ordering::Relaxed)
     }
 
+    /// Runs `f` with `resource`'s host copy, reusing the per-list cache while
+    /// `resource`'s host copy generation is unchanged (no global mutex or `Arc`
+    /// clone/drop on repeated reads). Re-entrant calls on the same list fall
+    /// back to `crate::resource::host_copy` without blocking.
+    pub(crate) fn with_host_copy<R>(
+        &self,
+        resource: crate::object::This,
+        f: impl FnOnce(&std::sync::Arc<crate::resource::HostTexture>) -> R,
+    ) -> Option<R> {
+        let mut copies = match self.read_copies.try_lock() {
+            Ok(c) => c,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return crate::resource::host_copy(resource).map(|c| f(&c));
+            }
+        };
+        let generation = crate::resource::host_generation(resource);
+        let copies = &mut *copies;
+        if generation != 0
+            && let Some((seen, copy)) = copies.by_texture.get(&(resource as usize))
+            && *seen == generation
+        {
+            return Some(f(copy));
+        }
+        let (generation, copy) = crate::resource::host_copy_at(resource)?;
+        let (_, copy) = match copies.by_texture.entry(resource as usize) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let (_, before) = o.insert((generation, copy));
+                copies.before.push(before);
+                o.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(v) => v.insert((generation, copy)),
+        };
+        Some(f(copy))
+    }
+
     /// Moves a title texture's host copy to `wanted` (a host state) in this
     /// list: the host texture and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
@@ -7064,11 +7115,22 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+        self.transition_held(&copy, wanted).map(|(before, _)| (texture, before))
+    }
+
+    /// [`HostList::transition`] for a host copy the caller already holds:
+    /// returns `(before, legal_wanted)` if a barrier is needed, without COM
+    /// `GetDesc` queries or extra `Hosted::made` lookups.
+    pub(crate) fn transition_held(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<(u32, u32)> {
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert((wanted, wanted, copy.clone()));
                 self.changed_something();
                 None
             }
@@ -7077,7 +7139,7 @@ impl HostList {
                 if before != wanted {
                     self.changed_something();
                 }
-                (before != wanted).then_some((texture, before))
+                (before != wanted).then_some((before, wanted))
             }
         }
     }
