@@ -321,8 +321,39 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// Two more kinds only serve rays (after codec-d/cool_fox `make.rs`):
 /// `CS_RaytracingResolve*` shades what a ray hit (some 1,000 programs) and
 /// `CS_ScreenProbes_ActivateRays*` picks the screen probes that cast rays.
+/// Extracts a human-readable compute entry-point name (e.g. `CS_..._Wrapped`)
+/// embedded in the raw DXBC/DXIL container, if present.
 #[cfg(windows)]
-fn for_rays(bytes: &[u8]) -> RayOnly {
+pub(crate) fn entry_name(bytes: &[u8]) -> Option<String> {
+    let mut best: Option<&[u8]> = None;
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if &bytes[i..i + 2] == b"CS"
+            && (i == 0 || bytes[i - 1] == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut end = i + 2;
+            while end < bytes.len()
+                && end - i < 96
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            let cand = &bytes[i..end];
+            if cand.len() >= 6 && (cand.ends_with(b"_Wrapped") || cand.starts_with(b"CS_") || cand.starts_with(b"CSCompute")) {
+                if best.is_none_or(|b| cand.len() > b.len()) {
+                    best = Some(cand);
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    best.and_then(|b| std::str::from_utf8(b).ok()).map(str::to_owned)
+}
+
+#[cfg(windows)]
+fn for_rays(hash: &str, bytes: &[u8]) -> RayOnly {
     let has = |name: &[u8]| bytes.windows(name.len()).any(|w| w == name);
     if has(b"CSComputeSkinning") {
         RayOnly::Skin
@@ -330,6 +361,8 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::Resolve
     } else if has(b"CS_ScreenProbes_ActivateRays") {
         RayOnly::Activate
+    } else if hash == "e30970f1727063fd" || has(b"CS_RaytracingImpostor") {
+        RayOnly::Impostor
     } else {
         RayOnly::No
     }
@@ -343,23 +376,25 @@ enum RayOnly {
     Skin,
     Resolve,
     Activate,
+    Impostor,
 }
 
 #[cfg(all(test, windows))]
 #[test]
 fn ray_programs_are_known_by_name() {
-    assert_eq!(for_rays(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."), RayOnly::Skin);
-    assert_eq!(for_rays(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."), RayOnly::No);
-    assert_eq!(for_rays(b"computeclothSkinning"), RayOnly::No);
-    assert_eq!(for_rays(b"..\0CS_RaytracingResolve_Opaque_12345678_Wrapped\0.."), RayOnly::Resolve);
-    assert_eq!(for_rays(b"..\0CS_ScreenProbes_ActivateRays_0_Wrapped\0.."), RayOnly::Activate);
+    assert_eq!(for_rays("0", b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."), RayOnly::Skin);
+    assert_eq!(for_rays("0", b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."), RayOnly::No);
+    assert_eq!(for_rays("0", b"computeclothSkinning"), RayOnly::No);
+    assert_eq!(for_rays("0", b"..\0CS_RaytracingResolve_Opaque_12345678_Wrapped\0.."), RayOnly::Resolve);
+    assert_eq!(for_rays("0", b"..\0CS_ScreenProbes_ActivateRays_0_Wrapped\0.."), RayOnly::Activate);
+    assert_eq!(for_rays("e30970f1727063fd", b""), RayOnly::Impostor);
 }
 
 /// Whether a dispatch of `this` is left out because it only serves rays,
 /// and nothing they could hit is there: every ray is a miss
 /// (`VICTORY_RT_MISS=1`) and the structure builder is off. Each kind runs
 /// anyway with its switch: `VICTORY_RT_SKIN=1`, `VICTORY_RT_RESOLVE=1`,
-/// `VICTORY_ACTIVATE_RAYS=1`.
+/// `VICTORY_ACTIVATE_RAYS=1`, `VICTORY_RT_IMPOSTOR=1`.
 #[cfg(windows)]
 pub(crate) fn skips_rt_skin(this: This) -> bool {
     fn off(switch: &str) -> bool {
@@ -370,6 +405,7 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
     static SKIN: OnceLock<bool> = OnceLock::new();
     static RESOLVE: OnceLock<bool> = OnceLock::new();
     static ACTIVATE: OnceLock<bool> = OnceLock::new();
+    static IMPOSTOR: OnceLock<bool> = OnceLock::new();
     if this.is_null() {
         return false;
     }
@@ -378,6 +414,7 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
         RayOnly::Skin => *SKIN.get_or_init(|| off("VICTORY_RT_SKIN")),
         RayOnly::Resolve => *RESOLVE.get_or_init(|| off("VICTORY_RT_RESOLVE")),
         RayOnly::Activate => *ACTIVATE.get_or_init(|| off("VICTORY_ACTIVATE_RAYS")),
+        RayOnly::Impostor => *IMPOSTOR.get_or_init(|| off("VICTORY_RT_IMPOSTOR")),
     }
 }
 
@@ -536,6 +573,13 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
+        #[cfg(windows)]
+        if shader.stage == "compute"
+            && let Some(entry) = entry_name(&shader.container)
+        {
+            tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, entry = %entry, "first bind");
+            continue;
+        }
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
 }
@@ -681,7 +725,7 @@ fn hand_out(
         #[cfg(windows)]
         builder,
         #[cfg(windows)]
-        rt_only: shaders.iter().filter(|s| s.stage == "compute").map(|s| for_rays(&s.container)).find(|k| *k != RayOnly::No).unwrap_or(RayOnly::No),
+        rt_only: shaders.iter().filter(|s| s.stage == "compute").map(|s| for_rays(&s.hash, &s.container)).find(|k| *k != RayOnly::No).unwrap_or(RayOnly::No),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

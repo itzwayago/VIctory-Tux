@@ -56,16 +56,31 @@ impl Slots {
         out
     }
 
-    /// One part of a round-robin scan. The pattern repeats at every word boundary.
-    fn part<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
-        const { assert!(PARTS > 0 && u64::BITS % PARTS == 0) };
-        if part >= PARTS {
+    /// One part of a power-of-two round-robin scan (`slot % parts == part`).
+    fn part_pow2(&self, part: u32, parts: u32) -> Vec<u32> {
+        debug_assert!(parts > 0 && parts.is_power_of_two());
+        if parts == 0 || !parts.is_power_of_two() || part >= parts {
             return Vec::new();
         }
-        let mask = (part..u64::BITS)
-            .step_by(PARTS as usize)
-            .fold(0, |mask, bit| mask | (1 << bit));
-        self.all(mask)
+        if parts <= u64::BITS {
+            let mask = (part..u64::BITS)
+                .step_by(parts as usize)
+                .fold(0u64, |mask, bit| mask | (1u64 << bit));
+            return self.all(mask);
+        }
+        let word_stride = (parts / u64::BITS) as usize;
+        let word_phase = (part / u64::BITS) as usize;
+        let mask = 1u64 << (part % u64::BITS);
+        let mut out = Vec::new();
+        for (n, bits) in self.0.iter().enumerate().skip(word_phase).step_by(word_stride) {
+            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn part<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
+        self.part_pow2(part, PARTS)
     }
 
     /// All of them, and none is left.
@@ -2886,10 +2901,10 @@ impl HostHeap {
         self.buffers.all(u64::MAX)
     }
 
-    /// Of [`HostHeap::buffer_slots`], those of one of `PARTS` parts: every
-    /// slot is in the same part each time.
-    pub(crate) fn buffer_slots_of<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
-        self.buffers.part::<PARTS>(part)
+    /// Of [`HostHeap::buffer_slots`], those of one of `parts` (power-of-two)
+    /// parts: every slot is in the same part each time.
+    pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
+        self.buffers.part_pow2(part, parts)
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -6672,6 +6687,13 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         for part in 0..16 {
             let expected: Vec<_> = live.iter().copied().filter(|slot| slot % 16 == part).collect();
             assert_eq!(set.part::<16>(part), expected);
+        }
+        for parts in [64u32, 128u32] {
+            for part in 0..parts {
+                let expected: Vec<_> = live.iter().copied().filter(|slot| slot % parts == part).collect();
+                assert_eq!(set.part_pow2(part, parts), expected);
+            }
+            assert!(set.part_pow2(parts, parts).is_empty());
         }
         assert!(set.part::<16>(16).is_empty());
         assert_eq!(set.take(), live);

@@ -151,6 +151,14 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::early_depth_on() {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
         }
+        bytes.extend_from_slice(b"VICTORY_LDS_STATIC=1");
+        if let Some(v) = std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK") {
+            bytes.extend_from_slice(b"VICTORY_LDS_WRITE_ONLY_OK=");
+            bytes.extend_from_slice(v.as_encoded_bytes());
+        }
+        if victory_shader::emit::mesh_payload_bytes() != 0 {
+            bytes.extend_from_slice(b"VICTORY_MESH_LAUNCH=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

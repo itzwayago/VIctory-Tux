@@ -610,17 +610,22 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Passes after which every buffer slot of the heap was looked at again.
-const HEAP_ROUND: u64 = 16;
+/// Passes after which every buffer slot of the heap was looked at again
+/// (`VICTORY_HEAP_ROUND`, power of two 1..=256; default 64).
+fn heap_round() -> u64 {
+    static ROUND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ROUND.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_ROUND")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n >= 1)
+            .map_or(64, |n| n.next_power_of_two().clamp(1, 256))
+    })
+}
 
 /// Whether the slots looked at again for no write are a part of them at
-/// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
-/// them at every sixteenth pass, as before).
-///
-/// All at once was some 115 ms on a thread that records the frame, every
-/// sixteenth frame (72,000 slots; run record-1: 11 ms a pass in the lines
-/// without such a pass, 22 in those of ten frames with one). A slot is
-/// looked at as often as before.
+/// every pass, each slot once per [`heap_round`] passes (`VICTORY_HEAP_SPREAD=0`:
+/// all of them at once, as before).
 fn heap_spread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPREAD").is_none_or(|v| v != "0"))
@@ -630,6 +635,16 @@ fn heap_spread() -> bool {
 /// ([`State::heap_buffers`]), by slot.
 #[derive(Default)]
 struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+
+/// Incremental per-copy span cached across [`heap_buffer_pass`] frames so a
+/// pass does not scan ~80k unchanged heap slots to rebuild the span table.
+struct CopySpan {
+    copy: std::sync::Arc<crate::shadow::Shadow>,
+    from: u64,
+    to: u64,
+    count: u32,
+    dirty: bool,
+}
 
 /// Whether the heap buffer pass runs once a frame for each view heap a list
 /// binds, not once for all of them, and a list holds each heap's table of
@@ -646,13 +661,148 @@ fn sweep_per_heap() -> bool {
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    spans: crate::host::ByCopy<CopySpan>,
+    views: u32,
+    dirty_copies: usize,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self {
+            passes: 0,
+            ranges: HeapRanges(Vec::new()),
+            spans: Default::default(),
+            views: 0,
+            dirty_copies: 0,
+            unwatched: Default::default(),
+        }
+    }
+}
+
+impl BufferSweep {
+    fn clear_ranges(&mut self) {
+        self.ranges.0.clear();
+        self.spans.clear();
+        self.views = 0;
+        self.dirty_copies = 0;
+    }
+
+    fn set_slot(&mut self, slot: u32, next: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>) {
+        let idx = slot as usize;
+        if let Some(Some((old_s, old_from, old_to))) = self.ranges.0.get(idx) {
+            if let Some((new_s, new_from, new_to)) = &next
+                && std::sync::Arc::ptr_eq(old_s, new_s)
+                && *old_from == *new_from
+                && *old_to == *new_to
+            {
+                return;
+            }
+        } else if next.is_none() {
+            return;
+        }
+        let prev = if idx < self.ranges.0.len() { self.ranges.0[idx].take() } else { None };
+        if let Some((old_s, old_from, old_to)) = prev {
+            self.views -= 1;
+            let key = std::sync::Arc::as_ptr(&old_s) as usize;
+            if let Some(span) = self.spans.get_mut(&key) {
+                span.count -= 1;
+                if span.count == 0 {
+                    if span.dirty {
+                        self.dirty_copies -= 1;
+                    }
+                    self.spans.remove(&key);
+                } else if !span.dirty && (old_from == span.from || old_to == span.to) {
+                    span.dirty = true;
+                    self.dirty_copies += 1;
+                }
+            }
+        }
+        if let Some((new_s, new_from, new_to)) = next {
+            self.views += 1;
+            let key = std::sync::Arc::as_ptr(&new_s) as usize;
+            match self.spans.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let span = e.get_mut();
+                    span.count += 1;
+                    span.from = span.from.min(new_from);
+                    span.to = span.to.max(new_to);
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(CopySpan {
+                        copy: new_s.clone(),
+                        from: new_from,
+                        to: new_to,
+                        count: 1,
+                        dirty: false,
+                    });
+                }
+            }
+            self.ranges.set(slot, Some((new_s, new_from, new_to)));
+        }
+    }
+
+    /// Drops slots of `part` (modulo `parts`) that are no longer in the sorted
+    /// `present` list, without touching slots that stayed present.
+    fn prune_part(&mut self, part: u32, parts: u32, present: &[u32]) {
+        let mut keep = present.iter().copied().peekable();
+        let len = self.ranges.0.len();
+        let mut slot = part as usize;
+        while slot < len {
+            while keep.peek().is_some_and(|&s| (s as usize) < slot) {
+                keep.next();
+            }
+            if keep.peek() == Some(&(slot as u32)) {
+                keep.next();
+            } else if self.ranges.0[slot].is_some() {
+                self.set_slot(slot as u32, None);
+            }
+            slot += parts as usize;
+        }
+    }
+
+    fn recompute_dirty(&mut self) {
+        if self.dirty_copies == 0 {
+            return;
+        }
+        if self.dirty_copies == 1 {
+            let Some((&dirty_key, span)) = self.spans.iter_mut().find(|(_, s)| s.dirty) else {
+                self.dirty_copies = 0;
+                return;
+            };
+            let (mut from, mut to) = (u64::MAX, 0u64);
+            for (shadow, f, t) in self.ranges.ranges() {
+                if std::sync::Arc::as_ptr(shadow) as usize == dirty_key {
+                    from = from.min(*f);
+                    to = to.max(*t);
+                }
+            }
+            span.from = from;
+            span.to = to;
+            span.dirty = false;
+            self.dirty_copies = 0;
+            return;
+        }
+        for span in self.spans.values_mut() {
+            if span.dirty {
+                span.from = u64::MAX;
+                span.to = 0;
+            }
+        }
+        for (shadow, f, t) in self.ranges.ranges() {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            if let Some(span) = self.spans.get_mut(&key)
+                && span.dirty
+            {
+                span.from = span.from.min(*f);
+                span.to = span.to.max(*t);
+            }
+        }
+        for span in self.spans.values_mut() {
+            span.dirty = false;
+        }
+        self.dirty_copies = 0;
     }
 }
 
@@ -670,6 +820,7 @@ impl<T> HeapRanges<T> {
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
+    #[cfg(test)]
     fn forget_part(&mut self, part: u32, parts: u32) {
         self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
     }
@@ -681,22 +832,23 @@ impl<T> HeapRanges<T> {
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::HeapRanges;
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
+        const ROUND: u64 = 16;
         let mut ranges = HeapRanges(Vec::new());
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
             ranges.set(slot, Some(((), 0, 1)));
         }
-        let parts = HEAP_ROUND as u32;
-        for pass in 1..=HEAP_ROUND {
-            let part = (pass % HEAP_ROUND) as u32;
+        let parts = ROUND as u32;
+        for pass in 1..=ROUND {
+            let part = (pass % ROUND) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
                 assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
@@ -916,23 +1068,30 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let round = heap_round();
     let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let all = kept.passes == 0 || (kept.passes % round == 0 && !heap_spread());
     let slots = if all {
-        ranges.0.clear();
+        kept.clear_ranges();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
-        let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
-        slots.extend(changed);
+        let (part, parts) = ((kept.passes % round) as u32, round as u32);
+        let mut slots = host.buffer_slots_of(part, parts);
+        kept.prune_part(part, parts, &slots);
+        if !changed.is_empty() {
+            slots.extend(changed);
+            slots.sort_unstable();
+            slots.dedup();
+        }
         slots
     } else {
-        changed
+        let mut slots = changed;
+        slots.sort_unstable();
+        slots.dedup();
+        slots
     };
-    *passes += 1;
+    kept.passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -995,24 +1154,18 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             range
         });
-        ranges.set(index, range);
+        kept.set_slot(index, range);
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    // Per host copy, the span its picked views cover (maintained incrementally).
+    kept.recompute_dirty();
+    let views = kept.views;
+    let copies = kept.spans.len();
+    let bytes: u64 = kept.spans.values().map(|s| s.to - s.from).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1024,22 +1177,37 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
-    let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
-        if every > 1 && shadow.unwatched() {
-            let id = shadow.id();
-            if let Some(&(last, low, high)) = unwatched.get(&id)
-                && frame >= last && frame - last < every && low <= *from && *to <= high
-            {
-                next_unwatched.insert(id, (last, low, high));
-                continue;
-            }
-            next_unwatched.insert(id, (frame, *from, *to));
+    let mut found = Vec::with_capacity(copies);
+    if every <= 1 {
+        kept.unwatched.clear();
+        for span in kept.spans.values() {
+            found.push((
+                span.copy.clone(),
+                span.from,
+                span.to.min(span.from + span.copy.left(span.from)),
+            ));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+    } else {
+        let mut next_unwatched = std::collections::HashMap::new();
+        for span in kept.spans.values() {
+            let (shadow, from, to) = (&span.copy, span.from, span.to);
+            if shadow.unwatched() {
+                let id = shadow.id();
+                if let Some(&(last, low, high)) = kept.unwatched.get(&id)
+                    && frame >= last
+                    && frame - last < every
+                    && low <= from
+                    && to <= high
+                {
+                    next_unwatched.insert(id, (last, low, high));
+                    continue;
+                }
+                next_unwatched.insert(id, (frame, from, to));
+            }
+            found.push((shadow.clone(), from, to.min(from + shadow.left(from))));
+        }
+        kept.unwatched = next_unwatched;
     }
-    *unwatched = next_unwatched;
     drop(kept);
     #[cfg(feature = "diagnostics")]
     let refreshed = std::time::Instant::now();
@@ -1056,7 +1224,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
@@ -3430,6 +3598,7 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        let launch = crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p| p.launch.as_ref());
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -3447,9 +3616,14 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
-                    let profiled = self.profile(list, "mesh");
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    let profiled = self.profile(list, if launch.is_some() { "mesh_launch" } else { "mesh" });
+                    match launch {
+                        Some(launch) => {
+                            crate::launch::record(list, launch.roots, crate::launch::Launch::Direct(x.min(65_535)));
+                        }
+                        // SAFETY: an open list with everything set.
+                        None => unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) },
+                    }
                     if let Some(slot) = profiled {
                         crate::gpuprof::after(&list.list, slot);
                     }
@@ -4214,7 +4388,7 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            self.buffers_written();
         }
         if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
@@ -4373,6 +4547,46 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // One mesh record of a pipeline with the launch stage: the draw
+        // reads it itself (`crate::launch`), no clamp of ours before it.
+        if kind == MESH
+            && max == 1
+            && count.is_none()
+            && let Some(launch) = &p.launch
+        {
+            let offset = args.offset(arguments);
+            if !offset.is_multiple_of(4) {
+                why("a mesh record not 4-byte aligned");
+                return false;
+            }
+            self.window = None;
+            args.refresh(list, arguments, len);
+            if !self.prepare_for(list, false, true) {
+                why("prepare failed");
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x} launched"), false));
+            #[cfg(feature = "diagnostics")]
+            list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+            // SAFETY: a live buffer.
+            let record = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
+            list.keep(&args.buffer);
+            self.mesh_scissor(list, true);
+            let profiled = self.profile(list, "mesh_launch");
+            let launched = crate::launch::record(list, launch.roots, crate::launch::Launch::Record(record));
+            if let Some(slot) = profiled {
+                crate::gpuprof::after(&list.list, slot);
+            }
+            self.mesh_scissor(list, false);
+            if !launched {
+                why("no budget for the launch");
+                return false;
+            }
+            self.drew(list, Some(p));
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -4473,6 +4687,21 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        // A mesh call the launch stage does not take (a count buffer, more
+        // than one record): the same pipeline without the stage.
+        if kind == MESH
+            && let Some(launch) = &p.launch
+        {
+            let Some(plain) = launch.plain() else {
+                why("no host pipeline without the launch stage");
+                return false;
+            };
+            // SAFETY: an open list and a live pipeline of the same root
+            // signature.
+            unsafe { list.list.SetPipelineState(plain) };
+            self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
+            list.keep(plain);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
