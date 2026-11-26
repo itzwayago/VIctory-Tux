@@ -1240,6 +1240,12 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// The host GPU wrote it by a copy or resolve (`crate::texture::host_written`).
+    host_written: std::sync::atomic::AtomicBool,
+    /// The first level its staging buffer holds (`u32::MAX` while none).
+    staged_first: std::sync::atomic::AtomicU32,
+    /// Cached "no target at its memory" answer for [`alias_of`]: `1 + bucket_count`; 0 if unset.
+    no_target: std::sync::atomic::AtomicU32,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1435,6 +1441,47 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Per-bucket change counters for [`TARGETS_AT`] (keyed by 64 KiB block),
+/// bumped under `TARGETS_AT` when a target enters so [`alias_of`] can cache
+/// negative lookups lock-free.
+#[cfg(windows)]
+const TARGET_BUCKETS: usize = 1024;
+#[cfg(windows)]
+static TARGET_CHANGES: [std::sync::atomic::AtomicU32; TARGET_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; TARGET_BUCKETS];
+
+#[cfg(windows)]
+fn target_changes(address: u64) -> &'static std::sync::atomic::AtomicU32 {
+    &TARGET_CHANGES[(address >> 16) as usize % TARGET_BUCKETS]
+}
+
+#[cfg(windows)]
+pub(crate) fn mark_host_written(this: This) {
+    if !this.is_null() {
+        resource(this).host.host_written.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn host_written_mark(this: This) -> bool {
+    !this.is_null() && resource(this).host.host_written.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub(crate) fn set_staged_first(this: This, first: u32) {
+    if !this.is_null() {
+        resource(this).host.staged_first.store(first, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn staged_first(this: This) -> u32 {
+    if this.is_null() {
+        return u32::MAX;
+    }
+    resource(this).host.staged_first.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -1479,8 +1526,28 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
+    let changes = target_changes(r.data() as u64);
+    let kept = r.host.no_target.load(std::sync::atomic::Ordering::Acquire);
+    if kept != 0 && kept == changes.load(std::sync::atomic::Ordering::Acquire).wrapping_add(1) {
+        return None;
+    }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let count = changes.load(Relaxed);
+    let found = target_at(&targets, this, r, one);
+    if found.is_none() {
+        r.host.no_target.store(count.wrapping_add(1), std::sync::atomic::Ordering::Release);
+    }
+    found
+}
+
+#[cfg(windows)]
+fn target_at(
+    targets: &std::collections::BTreeMap<u64, usize>,
+    this: This,
+    r: &Resource,
+    one: impl Fn(&ResourceDesc) -> bool,
+) -> Option<This> {
     let other = *targets.get(&(r.data() as u64))? as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
@@ -2782,6 +2849,9 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            host_written: std::sync::atomic::AtomicBool::new(false),
+            staged_first: std::sync::atomic::AtomicU32::new(u32::MAX),
+            no_target: std::sync::atomic::AtomicU32::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -2791,10 +2861,9 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            targets.insert(resource.data() as u64, at);
+            target_changes(resource.data() as u64).fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -3118,17 +3187,63 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
+const PLACED_SEEN: usize = 256;
+
+#[cfg(windows)]
+type PlacedSeen = (u64, [u32; 14], usize);
+
+#[cfg(windows)]
+thread_local! {
+    static PLACED_CACHE: std::cell::RefCell<Vec<PlacedSeen>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
+fn placed_slot(address: u64, desc: &[u32; 14]) -> usize {
+    let mut h = address.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for &w in desc {
+        h = (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h >> 40) as usize % PLACED_SEEN
+}
+
+#[cfg(windows)]
+fn placed_seen(address: u64, desc: &[u32; 14]) -> Option<This> {
+    PLACED_CACHE.with_borrow(|seen| {
+        let &(a, d, r) = seen.get(placed_slot(address, desc))?;
+        (a == address && d == *desc && r != 0).then_some(r as This)
+    })
+}
+
+#[cfg(windows)]
+fn keep_placed_seen(address: u64, desc: &[u32; 14], found: This) {
+    PLACED_CACHE.with_borrow_mut(|seen| {
+        if seen.is_empty() {
+            seen.resize(PLACED_SEEN, (0, [0; 14], 0));
+        }
+        seen[placed_slot(address, desc)] = (address, *desc, found as usize);
+    });
+}
+
+#[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Words 1 and 13 of the description are the filler of its layout
-    // (after the dimension, and at the end): the title leaves there what
-    // its stack held, and two views of one texture that differed only in
-    // them each got a resource and a host copy of their own, on a card
-    // that fills at world entry. They are not part of what a texture is.
-    // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let raw = *desc;
-    let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+    if let Some(r) = placed_seen(address, &raw) {
+        return Some(r);
+    }
+    let found = texture_at_locked(
+        address,
+        raw,
+        *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")),
+    )?;
+    keep_placed_seen(address, &raw, found);
+    Some(found)
+}
+
+#[cfg(windows)]
+fn texture_at_locked(address: u64, raw: [u32; 14], kept: bool) -> Option<This> {
+    let mut key = raw;
+    if !kept {
         key[1] = 0;
         key[13] = 0;
     }

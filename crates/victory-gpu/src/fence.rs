@@ -2,9 +2,10 @@
 //! GPU yet, so only signals (the title's, later our queues') move one.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::c_void;
-use std::sync::Mutex;
+use std::ffi::{OsString, c_void};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -123,6 +124,60 @@ extern "system" fn completed_called(this: This) -> u64 {
     crate::timeline::polled(this as usize, value);
     value
 }
+#[cfg(windows)]
+pub(crate) fn wake_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch(std::env::var_os("VICTORY_FENCE_WAKE")))
+}
+
+#[cfg(windows)]
+pub(crate) fn value_wake_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch(std::env::var_os("VICTORY_VALUE_WAKE")))
+}
+
+#[cfg(windows)]
+fn switch(value: Option<OsString>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+#[cfg(windows)]
+const BLOCKING_WAIT_MS: u64 = 250;
+#[cfg(windows)]
+const WAIT_SLICE_MS: u128 = 10;
+
+#[cfg(windows)]
+pub(crate) fn wait_reached(word: &AtomicU64, value: u64, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let current = word.load(Ordering::Acquire);
+        if current >= value {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let ms = (deadline - now).as_millis().clamp(1, WAIT_SLICE_MS) as u32;
+        // SAFETY: sleeps while `word` holds `current` for 8 bytes of a live u64.
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitOnAddress(
+                (word as *const AtomicU64).cast(),
+                (&raw const current).cast(),
+                std::mem::size_of::<u64>(),
+                ms,
+            );
+        }
+        crate::queue::release_held(false);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn wake_word(at: *const c_void) {
+    // SAFETY: waking an address with no waiters is a no-op.
+    unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(at) };
+}
+
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,19 +190,21 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
+        drop(waiters);
         // With submissions sent to the card and not waited for
         // (`crate::host::late`) the signal may be behind them: they are
         // settled, which sets it.
         #[cfg(windows)]
         if crate::host::late() {
-            drop(waiters);
             crate::queue::before_sync();
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
-            tracing::warn!(value, "blocking fence wait not implemented");
-            return E_NOTIMPL;
+        }
+        #[cfg(windows)]
+        if wake_on() && wait_reached(&fence.value, value, Duration::from_millis(BLOCKING_WAIT_MS)) {
+            return S_OK;
         }
         // shortcut: a null event means "block until reached"; nothing can
         // reach it while no GPU work runs, so fail instead of hanging.
@@ -171,6 +228,11 @@ pub(crate) fn set(this: This, value: u64) {
         }
         !reached
     });
+    drop(waiters);
+    #[cfg(windows)]
+    if wake_on() {
+        wake_word((&raw const fence.value).cast());
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");

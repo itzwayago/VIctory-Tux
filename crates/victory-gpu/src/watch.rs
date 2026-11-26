@@ -2953,7 +2953,7 @@ fn protect_run(g: &Guards, from: usize, to: usize, claims: &mut Claims) {
 /// `VICTORY_GUARD_HOLES=0` looks at the first address only, as before.
 fn is_view(start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
@@ -2969,12 +2969,18 @@ fn is_view(start: usize, end: usize) -> bool {
         if info.Type == MEM_MAPPED {
             return true;
         }
+        // Free memory is not the runtime's to watch: guarding a free window
+        // (such as 0..4 MiB under Wine, where the process heap lives) makes
+        // later heap writes fault under the guard lock and deadlock.
+        if info.State == MEM_FREE {
+            return false;
+        }
         // Committed memory that is no view (the title's heaps, ours), or
         // the answer as it was before.
         if info.State == MEM_COMMIT || !holes {
             return false;
         }
-        // A hole (a placeholder, or free): on to what follows it.
+        // A reserved placeholder hole: on to what follows it.
         let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
         if next <= at || next >= end {
             return true;
@@ -3700,7 +3706,18 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     let mut g = guards();
     let first = at / BLOCK;
-    let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
+    let opened_first = {
+        let opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
+        opened.keys().copied().filter(|&b| b >= first).min()
+    };
+    let noted = [
+        g.protected.range(first..).next(),
+        g.absent.range(first..).next(),
+        g.foreign.range(first..).next().copied(),
+        g.aliased.range(first..).next(),
+        BESIDE.set_in(first, usize::MAX).next(),
+        opened_first,
+    ];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
     };
@@ -3722,6 +3739,19 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
     for block in foreign {
         g.foreign.remove(&block);
+    }
+    let aliased: Vec<usize> = g.aliased.range(first..end).collect();
+    for block in aliased {
+        g.aliased.remove(block);
+    }
+    for block in BESIDE.set_in(first, end) {
+        BESIDE.clear(block);
+    }
+    {
+        let mut opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
+        if !opened.is_empty() {
+            opened.retain(|block, _| !(first..end).contains(block));
+        }
     }
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
@@ -3782,9 +3812,18 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     for block in foreign {
         g.foreign.remove(&block);
     }
-    let aliased: Vec<usize> = g.aliased.range(range).collect();
+    let aliased: Vec<usize> = g.aliased.range(range.clone()).collect();
     for block in aliased {
         g.aliased.remove(block);
+    }
+    for block in BESIDE.set_in(range.start, range.end) {
+        BESIDE.clear(block);
+    }
+    {
+        let mut opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
+        if !opened.is_empty() {
+            opened.retain(|block, _| !range.contains(block));
+        }
     }
     g
 }

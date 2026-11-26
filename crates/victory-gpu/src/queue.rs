@@ -864,6 +864,10 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        #[cfg(windows)]
+        if crate::fence::value_wake_on() {
+            crate::fence::wake_word(at.cast());
+        }
     }
 }
 

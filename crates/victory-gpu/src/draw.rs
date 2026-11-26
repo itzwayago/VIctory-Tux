@@ -845,6 +845,26 @@ macro_rules! once {
     }};
 }
 
+/// Whether a draw or dispatch whose program reads descriptor tables is
+/// dropped while no view heap of ours is set (`VICTORY_NO_HEAP_GUARD`, on
+/// under Wine; `=0` off).
+fn no_heap_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::wine::on_wine() && std::env::var_os("VICTORY_NO_HEAP_GUARD").is_none_or(|v| v != "0"))
+}
+
+pub(crate) static NO_HEAP_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn no_heap_dropped(pipeline: &str) {
+    let n = NO_HEAP_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.len() < 500 && seen.insert(pipeline.to_owned()) {
+        tracing::warn!(pipeline, count = n, "a program that reads descriptor tables with no view heap of ours set: dropped (VICTORY_NO_HEAP_GUARD)");
+    }
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -1545,6 +1565,16 @@ impl State {
             once!("a dispatch without a view heap that needs one gets the title's");
             self.heaps[0] = heap;
         }
+        if no_heap_guard() {
+            let reads_tables = p.stages.iter().any(|s| {
+                s.translated().used.iter().any(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler)
+            });
+            let heap_set = self.heaps[0] != 0 && crate::descriptor::heap(self.heaps[0] as This).host().is_some();
+            if reads_tables && !heap_set {
+                no_heap_dropped(&p.name);
+                return false;
+            }
+        }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
         // (`VICTORY_FALLBACK_HEAPS=1`, codec-d/cool_fox 641835a4: a host
@@ -2093,30 +2123,39 @@ impl State {
     /// title's bake programs. The uploads are recorded into `list` ahead
     /// of the draw being bound, as the world's pass records them.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
+        const LOADING_DRAIN_MAX_DRAWS: u64 = 150;
+        const LOADING_DRAIN_MS: u64 = 400;
+        const LOADING_DRAIN_MAX_MS: u64 = 1500;
+        const LOADING_DRAIN_BYTES: u64 = 256 << 20;
+        const EARLY_PASS_DEFAULT_BYTES: u64 = 64 << 20;
+
+        static LOADING_DRAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static PASS_BYTES_OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let loading_drain = *LOADING_DRAIN.get_or_init(|| std::env::var_os("VICTORY_LOADING_DRAIN").is_none_or(|v| v != "0"));
+        let pass_bytes_override = *PASS_BYTES_OVERRIDE.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_PASS_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|mb| mb.min(u64::MAX >> 20) << 20)
+        });
         let (early_ms, bake_ms) = early_budgets();
-        if compute || (early_ms == 0 && bake_ms == 0) {
+        if compute || (early_ms == 0 && bake_ms == 0 && !loading_drain) {
             return;
         }
         let bake = bake_ms > 0
             && p.stages.iter().any(|s| s.shader.bakes || BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static BAKE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static EARLY_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+        static PREV_FRAME_DRAWS: AtomicU64 = AtomicU64::new(0);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
+        if BAKE_FRAME.swap(frame, Ordering::Relaxed) != frame {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-        let budget = if bake && left > 0 {
-            // What a bake may read must be there now: up to 2 GiB.
-            (left, 2 << 30)
-        } else if first && early_ms > 0 {
-            (early_ms, 64 << 20)
-        } else {
-            return;
-        };
         let Some(heap) = self
             .heaps
             .iter()
@@ -2129,7 +2168,37 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
+        let prev_frame = EARLY_FRAME.swap(frame, Ordering::Relaxed);
+        let first = prev_frame != frame;
+        if first {
+            let now_drawn = DRAWN.load(Ordering::Relaxed);
+            let prev = LAST_DRAWN.swap(now_drawn, Ordering::Relaxed);
+            if prev_frame != u64::MAX {
+                PREV_FRAME_DRAWS.store(now_drawn.saturating_sub(prev), Ordering::Relaxed);
+            }
+        }
         let bake = bake && left > 0;
+        let budget = if bake {
+            // What a bake may read must be there now: up to 2 GiB.
+            (left, 2 << 30)
+        } else if first {
+            let prev_draws = PREV_FRAME_DRAWS.load(Ordering::Relaxed);
+            if loading_drain && prev_draws < LOADING_DRAIN_MAX_DRAWS && host.texture_slots_has_due(frame) {
+                (
+                    LOADING_DRAIN_MS.max(early_ms).min(LOADING_DRAIN_MAX_MS),
+                    pass_bytes_override.unwrap_or(LOADING_DRAIN_BYTES),
+                )
+            } else if early_ms > 0 {
+                (
+                    early_ms.min(LOADING_DRAIN_MAX_MS),
+                    pass_bytes_override.unwrap_or(EARLY_PASS_DEFAULT_BYTES),
+                )
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
         if bake && !first && bake_exact() {
             let (writes, noted) = host.texture_news();
             if !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1 {
@@ -3694,7 +3763,10 @@ impl State {
                         if crate::port_cbv::in_place_on() {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
-                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                    let gpu = shadow.gpu(address);
+                                    if host.constant_raw_at(index, &shadow.buffer, gpu, size)
+                                        || (!host.has_raw_twins() && host.constant_direct_at(index, &shadow.buffer, gpu, size))
+                                    {
                                         crate::port_cbv::in_place(size);
                                         continue;
                                     }
@@ -4239,7 +4311,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                signature,
                 max,
                 &bounded,
                 at,
@@ -4308,13 +4380,23 @@ mod thread_tests {
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+/// once and cached per thread without global mutex contention or COM refcounting.
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<((u32, u32), &'static ID3D12CommandSignature)>> = const { std::cell::Cell::new(None) };
+    }
+    let key = (kind, stride);
+    if let Some((k, s)) = LAST.get()
+        && k == key
+    {
+        return Some(s);
+    }
+    static MADE: std::sync::Mutex<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+    if let Some(&(_, s)) = made.iter().find(|&&(k, _)| k == key) {
+        LAST.set(Some((key, s)));
+        return Some(s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -4339,8 +4421,9 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
         once!(error = %e, kind, stride, "host command signature refused");
         return None;
     }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
+    let signature: &'static ID3D12CommandSignature = Box::leak(Box::new(signature?));
+    made.push((key, signature));
+    LAST.set(Some((key, signature)));
     Some(signature)
 }
 

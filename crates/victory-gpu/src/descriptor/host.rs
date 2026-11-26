@@ -5,7 +5,7 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -177,6 +177,12 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Taken)>,
+    /// Signalled whenever [`HostHeap::release`] returns dynamic slots.
+    released: Condvar,
+    /// Per-heap frame and shortest table size that timed out waiting for
+    /// dynamic slots (reset whenever slots return).
+    timed_out_frame: std::sync::atomic::AtomicU64,
+    timed_out_min: std::sync::atomic::AtomicU32,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1151,6 +1157,11 @@ impl TextureQueue {
         Self::in_order(self.all_due(frame), max)
     }
 
+    /// Whether any slot in the queue is due at `frame`.
+    fn has_due(&self, frame: u64) -> bool {
+        self.slots.values().any(|w| w.due <= frame)
+    }
+
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
     fn all_due(&self, frame: u64) -> Due {
         let mut due = Due::default();
@@ -1886,6 +1897,9 @@ impl HostHeap {
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             keeping: Mutex::default(),
             next: Mutex::new((0, Taken::new(extra as usize))),
+            released: Condvar::new(),
+            timed_out_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            timed_out_min: std::sync::atomic::AtomicU32::new(u32::MAX),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -2002,18 +2016,57 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        static WAIT_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let wait = *WAIT_MS.get_or_init(|| {
+            std::env::var("VICTORY_DYNAMIC_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15)
+        });
+        let began = std::time::Instant::now();
+        let deadline = std::time::Duration::from_millis(wait);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
+        let n_usize = n as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        // (A run cannot wrap past the end: the two passes are searched apart.)
-        let found = if enough { taken.find(cursor, end, n).or_else(|| taken.find(0, second_end, n)) } else { None };
+        let (found, enough) = loop {
+            let (next, taken) = &mut *guard;
+            let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
+                && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+            // Search from `next` on, then from the start (extending past cursor by
+            // n - 1 so contiguous runs crossing the cursor are not missed).
+            let cursor = *next as usize;
+            let second_end = cursor.saturating_add(n_usize.saturating_sub(1)).min(end);
+            // (A run cannot wrap past the end: the two passes are searched apart.)
+            let found = if enough {
+                taken.find(cursor, end, n_usize).or_else(|| taken.find(0, second_end, n_usize))
+            } else {
+                None
+            };
+            let frame = crate::frame::current();
+            let elapsed = began.elapsed();
+            let over = elapsed >= deadline;
+            let already_timed_out = self.timed_out_frame.load(std::sync::atomic::Ordering::Relaxed) == frame
+                && n >= self.timed_out_min.load(std::sync::atomic::Ordering::Relaxed);
+            if found.is_none() && over && wait != 0 {
+                if self.timed_out_frame.load(std::sync::atomic::Ordering::Relaxed) != frame {
+                    self.timed_out_frame.store(frame, std::sync::atomic::Ordering::Relaxed);
+                    self.timed_out_min.store(n, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.timed_out_min.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if found.is_some() || over || already_timed_out {
+                break (found, enough);
+            }
+            if enough {
+                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
+            }
+            let remaining = deadline.saturating_sub(elapsed);
+            guard = self
+                .released
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        };
+        let (next, taken) = &mut *guard;
+        let n = n_usize;
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -2082,6 +2135,11 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// Whether any slot in the queue of textures picked by index is due at `frame`.
+    pub(crate) fn texture_slots_has_due(&self, frame: u64) -> bool {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).has_due(frame)
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -2952,20 +3010,48 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
+    /// returned), retiring any host resources those slots kept alive so
+    /// released dynamic tables do not pin evicted VRAM/shared memory.
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if (at as usize) < end {
-            let given = guard.1.set(at as usize, end, false) as u32;
-            GIVEN[1].fetch_add(u64::from(given), std::sync::atomic::Ordering::Relaxed);
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        let mut retired: Vec<ID3D12Resource> = Vec::new();
+        let released_any = {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let end = (at + n).min(self.dynamic) as usize;
+            if (at as usize) < end {
+                // Clear kept resources before marking slots free so no new
+                // allocation can race on the same slot index.
+                for slot_idx in (first as usize)..(self.count as usize + end) {
+                    if let Some(slot) = self.kept.get(slot_idx)
+                        && let Some(old) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        retired.push(old);
+                    }
+                }
+                let given = guard.1.set(at as usize, end, false) as u32;
+                if given > 0 {
+                    GIVEN[1].fetch_add(u64::from(given), std::sync::atomic::Ordering::Relaxed);
+                    self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                    self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                    self.timed_out_frame.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+                    self.timed_out_min.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if released_any {
+            self.released.notify_all();
+        }
+        for old in retired {
+            crate::host::retire(old);
         }
     }
 
@@ -3274,6 +3360,40 @@ impl HostHeap {
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep(index, holds.then(|| buffer.clone()));
+    }
+
+    /// Whether this heap has raw twins (`raw_twins` enabled on a 2^22 heap).
+    pub(crate) fn has_raw_twins(&self) -> bool {
+        !self.twins.is_empty()
+    }
+
+    /// On capped 1M heaps without raw twins, binds a 256-byte-aligned in-place
+    /// constant buffer directly as a CBV at `index` with no CPU copy.
+    pub(crate) fn constant_direct_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+        if !gpu.is_multiple_of(256) {
+            return false;
+        }
+        let Some(host) = host() else { return false };
+        // SAFETY: a live buffer.
+        let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+        let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width) else {
+            return false;
+        };
+        let bytes = constant_bytes(size).min(((width - offset) & !255) as u32);
+        if bytes == 0 {
+            return false;
+        }
+        let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: bytes,
+        };
+        // SAFETY: slot in our heap; range lies inside the live buffer.
+        unsafe {
+            host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
+        }
+        self.put(index);
+        self.keep(index, Some(buffer.clone()));
+        true
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
