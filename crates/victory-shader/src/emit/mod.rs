@@ -186,6 +186,15 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// Elide provably redundant `split_lds` group barriers within an all-lane block
+/// (consecutive `ds_read`s without an intervening write, and the first LDS
+/// access immediately after a group barrier or block-entry meeting;
+/// `VICTORY_SPLIT_LDS_OPT=1`, opt-in so cached translations keep their key).
+pub fn split_lds_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_LDS_OPT").is_some_and(|v| v == "1"))
+}
+
 /// Whether buffer atomics of the ray-tracing structure builder stand between
 /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.

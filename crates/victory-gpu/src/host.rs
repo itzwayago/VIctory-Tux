@@ -2542,6 +2542,9 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Table CBV snapshots reused within a recording epoch (`VICTORY_CBV_SNAPSHOT_REUSE=1`).
+    cbv_snapshots: std::collections::HashMap<(u64, u32), (ID3D12Resource, u64), std::hash::BuildHasherDefault<AddressHash>>,
+    cbv_epoch: u64,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// Last GPU source copied into each aliased host texture in this list.
@@ -2593,6 +2596,8 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        self.cbv_snapshots.clear();
+        self.cbv_epoch += 1;
     }
 }
 
@@ -3057,15 +3062,20 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    merge_ranges(ranges);
+}
+
+/// Join valid ranges in place so the next flight can reuse their storage.
+fn merge_ranges(ranges: &mut Vec<(usize, usize)>) {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 <= previous.1 {
+            previous.1 = previous.1.max(next.1);
+            true
+        } else {
+            false
         }
-    }
-    *ranges = out;
+    });
 }
 
 /// Whether anything is in the air.
@@ -5604,15 +5614,20 @@ impl Host {
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                    written.extend(
+                        flight
+                            .back
+                            .iter()
+                            .flat_map(|(_, ranges)| ranges.iter().copied())
+                            .chain(flight.texture_back_ranges.iter().copied())
+                            .filter(|&(from, to)| from < to),
+                    );
                 }
             }
-            join_ranges(written, ranges);
+            merge_ranges(written);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -7509,6 +7524,9 @@ impl HostList {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
             if join_copies() {
                 *n += len;
+                deferred.title_written();
+                drop(deferred);
+                self.changed_something();
                 return;
             }
         }
@@ -7540,6 +7558,43 @@ impl HostList {
         self.defer_fill(to, src, len as usize);
         self.deferred().filled.insert(key, gpu);
         Some(gpu)
+    }
+
+    /// Recording epoch for table CBV snapshots (`VICTORY_CBV_SNAPSHOT_REUSE=1`).
+    pub(crate) fn cbv_epoch(&self) -> u64 {
+        self.deferred().cbv_epoch
+    }
+
+    /// Upload snapshot for a table CBV. When `VICTORY_CBV_SNAPSHOT_REUSE=1` is
+    /// set and `size` is a whole multiple of 256 in `256..=65_536`, repeated
+    /// bindings of `(address, size)` within the same recording epoch share the
+    /// first submit-time fill instead of allocating and copying again.
+    pub(crate) fn constant_scratch(
+        &self,
+        address: u64,
+        size: u32,
+        slot: (usize, u32),
+    ) -> Option<(ID3D12Resource, u64)> {
+        let reuse = reuse_cbv_snapshots() && (256..=65_536).contains(&size) && size.is_multiple_of(256);
+        let key = (address, size);
+        if reuse
+            && let Some((buffer, gpu)) = self.deferred().cbv_snapshots.get(&key)
+        {
+            return Some((buffer.clone(), *gpu));
+        }
+        let (buffer, gpu, to) = self.scratch_held(u64::from(size))?;
+        if reuse {
+            // Plain deferred fill (not `FillTo::Slot`) so every table slot
+            // sharing `(buffer, gpu)` observes the submitted bytes.
+            self.defer_fill(to, address as *const u8, size as usize);
+            let mut deferred = self.deferred();
+            if deferred.cbv_snapshots.len() < 4096 {
+                deferred.cbv_snapshots.insert(key, (buffer.clone(), gpu));
+            }
+        } else {
+            self.defer_constants(to, address as *const u8, size as usize, slot);
+        }
+        Some((buffer, gpu))
     }
 
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
@@ -8122,6 +8177,13 @@ impl HostList {
             SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// Whether repeated table CBV snapshots within the same recording epoch share
+/// one upload copy (`VICTORY_CBV_SNAPSHOT_REUSE=1`; off by default).
+fn reuse_cbv_snapshots() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CBV_SNAPSHOT_REUSE").is_some_and(|v| v == "1"))
 }
 
 /// The numbers of [`HostList::epoch`].
@@ -8934,8 +8996,8 @@ impl Batch {
         }
         let ahead = spans.len() > 1;
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            crate::watch::ask_ahead(&ranges);
+            let ranges = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2));
+            crate::watch::ask_ahead(ranges);
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -9098,13 +9160,12 @@ impl Batch {
         let ahead = self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
+            let ranges = self
                 .refreshes
                 .iter()
                 .filter(|r| r.0.asked_ahead())
-                .map(|r| (r.1, r.2))
-                .collect();
-            crate::watch::ask_ahead(&ranges);
+                .map(|r| (r.1, r.2));
+            crate::watch::ask_ahead(ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if wide_refresh() && self.refreshes.len() >= 4 {

@@ -159,6 +159,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::mesh_payload_bytes() != 0 {
             bytes.extend_from_slice(b"VICTORY_MESH_LAUNCH=1");
         }
+        if victory_shader::emit::split_lds_opt() {
+            bytes.extend_from_slice(b"VICTORY_SPLIT_LDS_OPT=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

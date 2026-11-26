@@ -361,6 +361,10 @@ fn for_rays(hash: &str, bytes: &[u8]) -> RayOnly {
         RayOnly::Resolve
     } else if has(b"CS_ScreenProbes_ActivateRays") {
         RayOnly::Activate
+    } else if (has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH")) || (has(b"CS_RaytraceVBuffer") && !has(b"Voxels")) {
+        RayOnly::Trace
+    } else if has(b"CS_GenerateShadowMasks_Raytraced") || has(b"CS_RTShadowTrace") || has(b"CS_RaytraceShadows") {
+        RayOnly::ShadowMask
     } else if hash == "e30970f1727063fd" || has(b"CS_RaytracingImpostor") {
         RayOnly::Impostor
     } else {
@@ -376,6 +380,8 @@ enum RayOnly {
     Skin,
     Resolve,
     Activate,
+    Trace,
+    ShadowMask,
     Impostor,
 }
 
@@ -387,6 +393,8 @@ fn ray_programs_are_known_by_name() {
     assert_eq!(for_rays("0", b"computeclothSkinning"), RayOnly::No);
     assert_eq!(for_rays("0", b"..\0CS_RaytracingResolve_Opaque_12345678_Wrapped\0.."), RayOnly::Resolve);
     assert_eq!(for_rays("0", b"..\0CS_ScreenProbes_ActivateRays_0_Wrapped\0.."), RayOnly::Activate);
+    assert_eq!(for_rays("0", b"..\0CS_ScreenProbes_TraceRays_BVH_0_Wrapped\0.."), RayOnly::Trace);
+    assert_eq!(for_rays("0", b"..\0CS_GenerateShadowMasks_Raytraced_0_Wrapped\0.."), RayOnly::ShadowMask);
     assert_eq!(for_rays("e30970f1727063fd", b""), RayOnly::Impostor);
 }
 
@@ -394,7 +402,8 @@ fn ray_programs_are_known_by_name() {
 /// and nothing they could hit is there: every ray is a miss
 /// (`VICTORY_RT_MISS=1`) and the structure builder is off. Each kind runs
 /// anyway with its switch: `VICTORY_RT_SKIN=1`, `VICTORY_RT_RESOLVE=1`,
-/// `VICTORY_ACTIVATE_RAYS=1`, `VICTORY_RT_IMPOSTOR=1`.
+/// `VICTORY_ACTIVATE_RAYS=1`, `VICTORY_RT_TRACE=1`, `VICTORY_RT_IMPOSTOR=1`.
+/// `VICTORY_SKIP_RT_SHADOW=1` opts into skipping ray-traced shadow masks.
 #[cfg(windows)]
 pub(crate) fn skips_rt_skin(this: This) -> bool {
     fn off(switch: &str) -> bool {
@@ -405,6 +414,8 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
     static SKIN: OnceLock<bool> = OnceLock::new();
     static RESOLVE: OnceLock<bool> = OnceLock::new();
     static ACTIVATE: OnceLock<bool> = OnceLock::new();
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    static SHADOW: OnceLock<bool> = OnceLock::new();
     static IMPOSTOR: OnceLock<bool> = OnceLock::new();
     if this.is_null() {
         return false;
@@ -414,6 +425,10 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
         RayOnly::Skin => *SKIN.get_or_init(|| off("VICTORY_RT_SKIN")),
         RayOnly::Resolve => *RESOLVE.get_or_init(|| off("VICTORY_RT_RESOLVE")),
         RayOnly::Activate => *ACTIVATE.get_or_init(|| off("VICTORY_ACTIVATE_RAYS")),
+        RayOnly::Trace => *TRACE.get_or_init(|| off("VICTORY_RT_TRACE")),
+        RayOnly::ShadowMask => *SHADOW.get_or_init(|| {
+            std::env::var_os("VICTORY_SKIP_RT_SHADOW").is_some_and(|v| v == "1") && off("VICTORY_RT_SHADOW")
+        }),
         RayOnly::Impostor => *IMPOSTOR.get_or_init(|| off("VICTORY_RT_IMPOSTOR")),
     }
 }

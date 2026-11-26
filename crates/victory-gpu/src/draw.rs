@@ -1461,6 +1461,8 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        // Only scratch-backed tables expire at a cut.
+        self.fresh_tables.retain(|_, t| t.cbv_epoch.is_none());
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3946,8 +3948,11 @@ impl State {
                 (table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
+            let cbv_epoch = Some(list.cbv_epoch());
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            if let Some(known) = self.fresh_tables.get_mut(&key)
+                && (known.cbv_epoch.is_none() || known.cbv_epoch == cbv_epoch)
+            {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -4004,7 +4009,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            let mut scratch_epoch = None;
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
@@ -4098,7 +4103,9 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                        scratch_epoch = cbv_epoch;
+                        let slot_key = (std::ptr::from_ref(heap) as usize, index);
+                        let Some((buffer, gpu)) = list.constant_scratch(address, size, slot_key) else {
                             if crate::port_cbv::table_raw_in_slot() {
                                 host.make_null_buffer(index);
                             } else {
@@ -4106,8 +4113,6 @@ impl State {
                             }
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
@@ -4149,6 +4154,10 @@ impl State {
                     }
                 }
             }
+            self.fresh_tables.insert(
+                key,
+                FreshTable { first, epoch: 0, ready: Vec::new(), cbv_epoch: scratch_epoch },
+            );
             made.push((slot, first * 32));
         }
         made
@@ -4926,6 +4935,8 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+    /// Recording CBV epoch when this table holds any scratch-backed CBV.
+    cbv_epoch: Option<u64>,
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
