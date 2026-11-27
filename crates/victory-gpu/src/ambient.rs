@@ -383,8 +383,9 @@ void keep(uint3 at : SV_DispatchThreadID) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        // Lamps and glints count, but not for everything.
-        sum += c / max(1.0, dot(c, LUMA) / 20.0);
+        // Softly compress direct-sun hotspots so white surfaces in sunlight
+        // cannot self-bounce into bloom feedback, while dim rooms stay linear.
+        sum += c / (1.0 + dot(c, LUMA) / 6.0);
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
@@ -471,6 +472,10 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
+    if (any(isnan(c)) || any(isinf(c))) {
+        scattered[at] = 0.0;
+        return;
+    }
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -526,7 +531,10 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // we cap over-bright misses without injecting extra HDR energy into bloom.
     float dark_room = saturate(1.0 - room_luma * 1.2);
     if (floor_frac > 0.0 && dark_room > 0.0) {
-        found = max(found, cells[CELLS].rgb * (floor_frac * level * dark_room));
+        // Bare metal in dark corners depends on specular misses to read at all;
+        // lift reflections gently indoors while keeping daylight lift at zero.
+        float metal_floor = min(floor_frac * 1.6, 0.45);
+        found = max(found, cells[CELLS].rgb * (metal_floor * level * dark_room));
     }
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
@@ -646,9 +654,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    float dark_room = saturate(1.0 - dot(cells[CELLS].rgb, LUMA) * 1.2);
-    if (floor_frac > 0.0 && dark_room > 0.0) {
-        found = max(found, cells[CELLS].rgb * (floor_frac * level * dark_room));
+    float room_luma = dot(cells[CELLS].rgb, LUMA);
+    // Indirect diffuse bounce cannot explode far above the room/scene mean on a
+    // single sunlit spot; capping local `found` stops sunlit cloth/concrete bloom.
+    float found_luma = dot(found, LUMA);
+    float local_cap = max(room_luma * 3.0 * level, 0.15);
+    if (found_luma > local_cap) {
+        found *= local_cap / found_luma;
+    }
+    float dark_room = saturate(1.0 - room_luma * 1.2);
+    // Keep full floor_frac in dim interiors and a gentler crease-modulated sky
+    // bounce floor outdoors so shaded backs of characters never crush to black.
+    if (floor_frac > 0.0) {
+        float outdoor_floor = 0.55 * lerp(0.55, 1.0, open);
+        float floor_scale = lerp(outdoor_floor, 1.0, dark_room);
+        found = max(found, cells[CELLS].rgb * (floor_frac * level * floor_scale));
     }
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
@@ -660,8 +680,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // For `fresh` seconds after the light around jumped (a new room) the
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
-    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
-    float top = max(dot(found, LUMA) * bound, 1e-6);
+    // Outdoors, foreground shaded backs lose local depth-weighted `found`, so
+    // anchor `top` to a room-scaled sky reference to keep valid sky GI intact
+    // while still capping HDR spikes and immediately clamping dark rooms.
+    float settled = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
+    float bound = fresh > 0.0 ? lerp(1.0, most, settled) : most;
+    float sky_ref = room_luma * level * lerp(0.45, 1.0, open) * (1.0 - dark_room) * lerp(0.5, 1.0, settled);
+    float ref_luma = max(dot(found, LUMA), sky_ref);
+    float top = max(ref_luma * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found);

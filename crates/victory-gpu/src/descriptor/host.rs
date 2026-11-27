@@ -1115,9 +1115,12 @@ impl Queued {
     }
 }
 
-/// Slots due of a [`TextureQueue`], of those looked at before and of the
-/// others: the frame each was written in, the slot and its write's number.
-type Due = [Vec<(u64, u32, u64)>; 2];
+/// Slots due of a [`TextureQueue`], grouped by priority:
+/// `[0]` active retries (partially uploaded mips, known in-place-mutating
+/// textures, and unmapped memory probes), `[1]` fresh/remapped uploads, and
+/// `[2]` passive rechecks of already-uploaded textures that must yield to new
+/// textures so streaming backlogs drain faster.
+type Due = [Vec<(u64, u32, u64)>; 3];
 
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
@@ -1190,14 +1193,21 @@ impl TextureQueue {
     fn all_due(&self, frame: u64) -> Due {
         let mut due = Due::default();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+            let bucket = if w.mapped > 0 || w.checked.changed_in_place || (w.looks > 0 && w.checked.fingerprint == 0) {
+                0
+            } else if w.checked.fingerprint != 0 {
+                2
+            } else {
+                1
+            };
+            due[bucket].push((w.written, index, w.write));
         }
         due
     }
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
     /// ten thousand slots are sorted).
-    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+    fn in_order([mut again, mut fresh, mut recheck]: Due, max: usize) -> Vec<(u32, u64)> {
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
         again.sort_unstable_by(newest_first);
@@ -1210,6 +1220,15 @@ impl TextureQueue {
             if new < old && order.len() < max {
                 old -= 1;
                 order.push((fresh[old].1, fresh[old].2));
+            }
+        }
+        if order.len() < max && !recheck.is_empty() {
+            recheck.sort_unstable_by(newest_first);
+            for &(_, index, write) in &recheck {
+                if order.len() >= max {
+                    break;
+                }
+                order.push((index, write));
             }
         }
         order.truncate(max);
@@ -1329,7 +1348,7 @@ impl TextureQueue {
         for w in self.slots.values() {
             if w.mapped > 0 {
                 c[3] += 1;
-            } else if w.looks > 0 {
+            } else if w.looks > 0 && w.checked.fingerprint == 0 {
                 c[2] += 1;
             }
             if w.due <= frame {
@@ -6438,6 +6457,52 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         queue.recheck(1, write, 801, checked);
         assert_eq!(queue.due(402, 1), [(1, new_write)]);
         assert_eq!(queue.checked(1, new_write), None);
+    }
+
+    #[test]
+    fn passive_rechecks_yield_to_fresh_and_partly_textures() {
+        let mut q = TextureQueue::default();
+        q.written(10, 1, 0, false); // will become passive recheck
+        q.written(11, 2, 0, false); // will become changed_in_place recheck
+        q.written(12, 3, 0, false); // will stay fresh
+        q.written(13, 4, 0, false); // will become partly
+        let write_of = |q: &TextureQueue, idx: u32| q.due(u64::MAX, 16).iter().find(|d| d.0 == idx).unwrap().1;
+        let w10 = write_of(&q, 10);
+        let w11 = write_of(&q, 11);
+        let w13 = write_of(&q, 13);
+        q.recheck(
+            10,
+            w10,
+            5,
+            TextureRecheck {
+                address: 0x10000,
+                bytes: 0x1000,
+                fingerprint: 1,
+                unchanged_looks: 0,
+                uploaded: 1,
+                changed_in_place: false,
+            },
+        );
+        q.recheck(
+            11,
+            w11,
+            5,
+            TextureRecheck {
+                address: 0x20000,
+                bytes: 0x1000,
+                fingerprint: 2,
+                unchanged_looks: 0,
+                uploaded: 2,
+                changed_in_place: true,
+            },
+        );
+        q.partly(13, w13, 5, 4096);
+        let order: Vec<u32> = q.due(5, 16).into_iter().map(|d| d.0).collect();
+        // Tier 0: partly (13) and changed_in_place (11); Tier 1: fresh (12); Tier 2: passive recheck (10).
+        assert_eq!(order, [13, 11, 12, 10]);
+        // Neither passive nor dynamic rechecks inflate the "waiting for memory" count.
+        assert_eq!(q.census(5)[2], 0);
+        assert_eq!(q.census(5)[3], 1);
     }
 
     #[test]
