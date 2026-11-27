@@ -1956,10 +1956,19 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_STRIDES {
-                        // Ours, not the title's: the shader picks buffers
-                        // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
+                    if srv
+                        && (slot == victory_shader::emit::SLOT_STRIDES
+                            || slot == victory_shader::emit::SLOT_TABLE_STRIDES)
+                    {
+                        // Ours, not the title's: SLOT_STRIDES triggers the
+                        // bindless heap buffer sweep; SLOT_TABLE_STRIDES only
+                        // binds the strides/bias buffer for descriptor tables.
+                        let gpu = if slot == victory_shader::emit::SLOT_STRIDES {
+                            self.heap_buffers(list)
+                        } else {
+                            self.heap_strides_only(list)
+                        };
+                        match gpu {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -2262,6 +2271,26 @@ impl State {
     /// made ready, once per list.
     /// shortcut: the buffers are read, not written: what such a shader
     /// writes through a picked unordered access view stays in the host
+    /// Binds the strides/bias buffer for [`victory_shader::emit::SLOT_TABLE_STRIDES`]
+    /// without running the bindless heap buffer sweep.
+    fn heap_strides_only(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.strides_gpu()?;
+        const ONCE_TABLE: usize = usize::MAX - 0x5f;
+        if list.first_use(ONCE_TABLE)
+            && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
@@ -3743,6 +3772,8 @@ impl State {
             } else {
                 host.slot_tabled(index);
             }
+        } else {
+            host.table_slot(index);
         }
     }
 
@@ -4019,7 +4050,8 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                let all = crate::descriptor::host::tabled_all();
+                for k in (0..n).filter(|&k| all || n <= 64 || group.entry(k).is_some()) {
                     host.slot_tabled(title + k);
                 }
             }
@@ -4993,7 +5025,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source))
+                || crate::resource::is_castable_e5_resource(*resource as This);
             // Look up the host copy once per texture per list (generation-cached,
             // no extra mutex locks or GetDesc queries on repeated reads).
             let _ = list.with_host_copy(*resource as This, |copy| {

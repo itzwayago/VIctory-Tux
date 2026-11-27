@@ -7709,17 +7709,22 @@ impl<'a> Lower<'a> {
             let zero = self.s.m.i32(0);
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
+            let addr_raw = if let Some(bias) = self.slot_bias(src, false)? {
+                self.s.m.bin(self.cur, Bin::Add, addr, bias)
+            } else {
+                addr
+            };
             let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
             let wide = Self::wide_loads();
             if wide {
-                let dwords = self.raw_dwords(h, addr, count);
+                let dwords = self.raw_dwords(h, addr_raw, count);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
             }
             for k in 0..if wide { 0 } else { count } {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = self.s.m.bin(b, Bin::Add, addr_raw, off);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
@@ -7781,7 +7786,12 @@ impl<'a> Lower<'a> {
                     root = true;
                     h
                 }
-                None => self.handle(site, src, false, (11, 0))?,
+                None => {
+                    if let Some(bias) = self.slot_bias(src, true)? {
+                        addr = self.s.m.bin(self.cur, Bin::Add, addr, bias);
+                    }
+                    self.handle(site, src, false, (11, 0))?
+                }
             };
             if Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
@@ -8156,8 +8166,17 @@ impl<'a> Lower<'a> {
                 vec![(1, d1), (2, d2), (3, d3), (4, depth)]
             }
             None => {
-                // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
+                // A raw view counts bytes; subtract any 16-byte floor bias so
+                // the record count reflects the title view's original length.
+                let mut n = field(self, 0);
+                if props.0 & 0xFF == 11
+                    && let Some(bias) = self.slot_bias(&src, true)?
+                {
+                    let ge = self.s.m.cmp(c, pred::IUGE, n, bias);
+                    let sub = self.s.m.bin(c, Bin::Sub, n, bias);
+                    let zero = self.s.m.i32(0);
+                    n = self.s.m.select(c, ge, sub, zero);
+                }
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
@@ -9164,6 +9183,23 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
+    /// The 0..15 byte start bias packed into the host's [`SLOT_STRIDES`] /
+    /// [`SLOT_TABLE_STRIDES`] dword for a raw view whose host descriptor starts
+    /// at its 16-byte floor (`VICTORY_SLOT_BIAS=1`).
+    fn slot_bias(&mut self, src: &Source, allow_table: bool) -> Result<Option<V>, Why> {
+        if !super::shader::slot_bias_on() {
+            return Ok(None);
+        }
+        let word = self.slot_word(src, allow_table)?;
+        Ok(word.map(|word| {
+            let c = self.cur;
+            let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
+            let shifted = self.s.m.bin(c, Bin::LShr, word, shift);
+            let mask = self.s.m.i32(0xF);
+            self.s.m.bin(c, Bin::And, shifted, mask)
+        }))
+    }
+
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]); `tables`: of a view in
     /// a table too, not only of one picked from the heap.
@@ -9171,14 +9207,22 @@ impl<'a> Lower<'a> {
         let Source::Loaded { load, first } = src else {
             return Ok(None);
         };
-        let heap = self
+        let root = self
             .scalar
             .get(load)
             .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap || tables && p.root == RootType::Table);
-        if !heap {
-            return Ok(None);
-        }
+            .map(|p| p.root);
+        let srv_slot = match root {
+            Some(RootType::ResourceHeap) => super::shader::SLOT_STRIDES,
+            Some(RootType::Table) if tables => {
+                if super::shader::slot_bias_on() {
+                    super::shader::SLOT_TABLE_STRIDES
+                } else {
+                    super::shader::SLOT_STRIDES
+                }
+            }
+            _ => return Ok(None),
+        };
         let key = (self.cur, *load, *first);
         if let Some(&v) = self.strides.get(&key) {
             return Ok(Some(v));
@@ -9193,7 +9237,7 @@ impl<'a> Lower<'a> {
         self.s.m.tag(slot, Tag::Clamp);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
+        let h = self.s.root_srv_handle(srv_slot);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
@@ -13414,6 +13458,12 @@ impl<'a> Lower<'a> {
             if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
                 off = byte;
             }
+        }
+        if !typed
+            && (index.is_none() || used.is_some_and(|u| u.stride == 1))
+            && let Some(bias) = self.slot_bias(src, true)?
+        {
+            off = self.s.m.bin(self.cur, Bin::Add, off, bias);
         }
         let c = self.cur;
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);

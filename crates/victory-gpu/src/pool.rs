@@ -30,8 +30,8 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
-const SPARE_KEPT: usize = 64;
+/// The same while the card has room ([`room`]): 1 GiB of them.
+const SPARE_KEPT: usize = 16;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
@@ -74,7 +74,7 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     if !keep {
         return SPARE;
     }
-    let ceiling = (u128::from(budget) * 85 / 100) as u64;
+    let ceiling = (u128::from(budget) * 78 / 100) as u64;
     let headroom = ceiling.saturating_sub(used);
     let fit = (headroom / 2 / BLOCK) as usize;
     fit.clamp(SPARE, SPARE_KEPT)

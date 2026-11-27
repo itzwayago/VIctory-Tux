@@ -38,14 +38,32 @@ pub const LAUNCH_SPACE: u32 = 9;
 /// root SRV also tells the host that the buffer views of the whole heap
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// Root SRV `t<SLOT_TABLE_STRIDES>` in [`ROOT_CBV_SPACE`] for shaders that read
+/// [`SLOT_STRIDES`] metadata only for descriptor-table views. Kept distinct from
+/// [`SLOT_STRIDES`] so the host binds the table without running the full
+/// bindless heap buffer sweep.
+pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride (max 2048).
+pub const VIEW_STRIDE_BITS: u32 = (1 << 24) - 1;
+/// Bit shift of the 4-bit raw-view start bias (0, 4, 8, or 12 bytes past the
+/// 16-byte floor of the host raw view) packed into a [`SLOT_STRIDES`] dword.
+pub const VIEW_BIAS_SHIFT: u32 = 24;
+/// Mask of the raw-view start bias in a [`SLOT_STRIDES`] dword.
+pub const VIEW_BIAS_MASK: u32 = 0xF << VIEW_BIAS_SHIFT;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+
+/// Whether translated shaders add the 0..15 byte raw-view start bias from
+/// [`SLOT_STRIDES`] / [`SLOT_TABLE_STRIDES`] bits `24..27` (`VICTORY_SLOT_BIAS=1`,
+/// off by default so existing shader caches stay valid until enabled).
+pub fn slot_bias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_BIAS").is_some_and(|v| v == "1"))
+}
 /// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
 /// clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;

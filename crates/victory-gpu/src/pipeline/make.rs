@@ -22,12 +22,60 @@
 //! 18e57db8 found the same).
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+/// Comma-separated 16-hex shader hashes to omit in all builds
+/// (`VICTORY_LEAVE_OUT`), avoiding both compilation and execution.
+fn leave_out_hashes() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        std::env::var("VICTORY_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    })
+}
+
+/// Comma-separated entry-name substrings to omit in all builds
+/// (`VICTORY_LEAVE_OUT_NAMES`), matched against shader container bytes.
+fn leave_out_names() -> &'static [Vec<u8>] {
+    static NAMES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        std::env::var("VICTORY_LEAVE_OUT_NAMES")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.as_bytes().to_vec())
+            .collect()
+    })
+}
+
+fn left_out_reason(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    let hashes = leave_out_hashes();
+    if !hashes.is_empty() && shaders.iter().any(|s| hashes.contains(&s.hash)) {
+        return Some("named in VICTORY_LEAVE_OUT");
+    }
+    let names = leave_out_names();
+    if !names.is_empty()
+        && shaders.iter().any(|s| {
+            names
+                .iter()
+                .any(|pat| !pat.is_empty() && s.container.windows(pat.len()).any(|w| w == pat.as_slice()))
+        })
+    {
+        return Some("matched VICTORY_LEAVE_OUT_NAMES");
+    }
+    None
+}
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -67,6 +115,16 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let left_out = left_out_reason(&shaders);
+        let made = OnceLock::new();
+        if let Some(why) = left_out {
+            let _ = made.set(None);
+            tracing::info!(
+                shaders = %shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+"),
+                why,
+                "pipeline left out"
+            );
+        }
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             compute: graphics.is_none() && shaders.first().is_some_and(|s| s.stage == "compute") && compute_waits(),
@@ -75,9 +133,9 @@ impl Pending {
             making_since: OnceLock::new(),
             shaders,
             graphics,
-            queue_state: AtomicU8::new(NOT_QUEUED),
+            queue_state: AtomicU8::new(if left_out.is_some() { MAKING } else { NOT_QUEUED }),
             was_slow: AtomicBool::new(false),
-            made: OnceLock::new(),
+            made,
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -89,12 +147,22 @@ impl Pending {
 
     fn make(&self) {
         self.making_since.get_or_init(Instant::now);
-        self.made.get_or_init(|| {
+        self.make_with(|| {
             let _building = crate::timeline::span("pipeline: build a host pipeline");
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
+        });
+    }
+
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        self.made.get_or_init(|| match catch_unwind(AssertUnwindSafe(build)) {
+            Ok(pipeline) => pipeline,
+            Err(_) => {
+                tracing::warn!(key = self.key, shaders = ?self.shaders, "host pipeline build panicked");
+                None
+            }
         });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -762,5 +830,24 @@ mod tests {
         let started = Instant::now();
         assert!(ready(&p).is_none());
         assert!(started.elapsed() <= wait_budget() + Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_panicking_pipeline_is_refused_and_the_worker_continues() {
+        let failed = Arc::new(Pending::new(Vec::new(), None));
+        let next = Arc::new(Pending::new(Vec::new(), None));
+        let failed_job = failed.clone();
+        let next_job = next.clone();
+
+        std::thread::spawn(move || {
+            failed_job.make_with(|| panic!("synthetic pipeline build panic"));
+            next_job.make_with(|| None);
+        })
+        .join()
+        .expect("the pipeline worker should survive");
+
+        assert!(matches!(failed.made.get(), Some(None)));
+        assert!(matches!(next.made.get(), Some(None)));
+        failed.make_with(|| panic!("a completed pipeline should not be rebuilt"));
     }
 }

@@ -210,11 +210,41 @@ pub(super) unsafe fn send(
 }
 
 /// A plan's slot, back once its submission has run.
-pub(super) fn give_back(slot: Slot) {
+pub(super) fn give_back(mut slot: Slot) {
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
+        let cap = bounce_cap_bytes();
+        if cap != u64::MAX
+            && let Some((_, size)) = slot.bounce
+        {
+            let kept: u64 = q
+                .free
+                .iter()
+                .filter_map(|s| s.bounce.as_ref().map(|b| b.1))
+                .sum();
+            if kept.saturating_add(size) > cap {
+                slot.bounce = None;
+            }
+        }
         q.free.push(slot);
     }
+}
+
+/// Cap on cached VRAM bounce buffers retained in `Queue::free`
+/// (`VICTORY_UP_QUEUE_MB`, default `64` MiB; `0` = unbounded) so 8 GB cards
+/// do not hold hundreds of megabytes of idle copy-queue bounce buffers.
+fn bounce_cap_bytes() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        match std::env::var("VICTORY_UP_QUEUE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            Some(0) => u64::MAX,
+            Some(mb) => mb.saturating_mul(1 << 20),
+            None => 64 << 20,
+        }
+    })
 }
 
 /// For the frame-rate line.

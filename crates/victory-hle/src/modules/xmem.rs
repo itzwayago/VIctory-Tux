@@ -179,6 +179,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+        if asked & 0x400 != 0 {
+            victory_gpu::title_memory_write_combined(at as usize, size);
+        }
     }
     if !at.is_null() && (placeholder || kind & MEM_RESERVE_PLACEHOLDER != 0) {
         victory_gpu::title_placeholder_reserved(at as usize, size);

@@ -71,6 +71,20 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Increments the reference count only while it is non-zero, so a weak table
+/// lookup cannot resurrect an object whose last reference is being released.
+#[cfg(windows)]
+pub(crate) fn add_ref_alive(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: caller holds the table lock that keeps `this` allocated until removed.
+    unsafe { &*this }
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1))
+        .is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

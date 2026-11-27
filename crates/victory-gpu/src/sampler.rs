@@ -59,22 +59,27 @@ impl Fields {
         } else {
             finite_lod(self.max_lod, min_lod).max(min_lod)
         };
+        let mut bias = if self.bias.is_nan() { 0.0 } else { self.bias };
+        // Mild optional mip LOD bias for non-comparison mipmapped samplers
+        // (`VICTORY_MIP_BIAS`, unset = 0.0); leaves UI/shadow/reduction samplers alone.
+        if self.mip > 0 && reduction == 0 && max_lod > min_lod {
+            let extra = mip_bias_override();
+            if extra != 0.0 {
+                bias += extra;
+            }
+        }
+        let max_aniso = if aniso {
+            self.anisotropy.clamp(1, max_aniso_cap())
+        } else {
+            1
+        };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
-            MipLODBias: if self.bias.is_nan() {
-                0.0
-            } else {
-                self.bias
-                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-            },
-            MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
-            } else {
-                1
-            },
+            MipLODBias: bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX),
+            MaxAnisotropy: max_aniso,
             ComparisonFunc: if reduction == 1 {
                 D3D12_COMPARISON_FUNC(self.compare as i32)
             } else {
@@ -85,6 +90,30 @@ impl Fields {
             MaxLOD: max_lod,
         }
     }
+}
+
+/// Optional cap on sampler anisotropy (`VICTORY_MAX_ANISO`, 1..=16; default 16).
+fn max_aniso_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_MAX_ANISO")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(16, |n| n.clamp(1, 16))
+    })
+}
+
+/// Optional additive mip LOD bias for plain mipmapped samplers
+/// (`VICTORY_MIP_BIAS`, finite f32; default 0.0).
+fn mip_bias_override() -> f32 {
+    static BIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *BIAS.get_or_init(|| {
+        std::env::var("VICTORY_MIP_BIAS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    })
 }
 
 /// Whether the host GPU filters anisotropically with point mips

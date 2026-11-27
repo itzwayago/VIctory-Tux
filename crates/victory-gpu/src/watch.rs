@@ -57,6 +57,14 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// Lock-free 2 MiB shard high-water note timestamps (`page >> 5` -> 32 * 64 KiB = 2 MiB).
+/// Updated on every `Shard::note` so `nothing_new_fast` can rule out writes in O(1)
+/// without acquiring journal shard locks or walking BTreeMaps.
+const FAST_SHARDS: usize = 4096;
+const FAST_SHARD_SHIFT: usize = 21;
+static FAST_NOTE_MAX: [std::sync::atomic::AtomicU64; FAST_SHARDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; FAST_SHARDS];
+
 impl Shard {
     const fn new() -> Shard {
         Shard { written: BTreeMap::new(), parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()) }
@@ -70,6 +78,8 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        FAST_NOTE_MAX[(page >> 5) & (FAST_SHARDS - 1)]
+            .fetch_max(now, std::sync::atomic::Ordering::Release);
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         if parts == WHOLE || !parts_on() {
@@ -1365,6 +1375,30 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+/// O(1) fast path for [`nothing_new`]: returns `true` when every 2 MiB shard
+/// covering `[start, end)` has its highest recorded write `<= since` and the
+/// range is covered by either lock-free published bits or `journal().ahead`.
+pub(crate) fn nothing_new_fast(start: usize, end: usize, since: u64) -> bool {
+    if since == 0 || start >= end {
+        return false;
+    }
+    let known = published(start, end);
+    if !known {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if !journal().ahead.holds(first, last) {
+            return false;
+        }
+    }
+    let a = start >> FAST_SHARD_SHIFT;
+    let b = (end - 1) >> FAST_SHARD_SHIFT;
+    if b - a >= FAST_SHARDS {
+        return false;
+    }
+    (a..=b).all(|s| {
+        FAST_NOTE_MAX[s & (FAST_SHARDS - 1)].load(std::sync::atomic::Ordering::Acquire) <= since
+    })
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -3039,7 +3073,8 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// `[from, to)`'s blocks, and gets those of the other views' blocks it can
 /// have now; a view whose block's claim cannot be had is not covered.
 fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
-    let mut all = true;
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
         if !g.protected.contains(block) {
@@ -3048,11 +3083,91 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
         #[cfg(feature = "diagnostics")]
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         g.aliased.insert(block);
-        let mut covered = true;
         for other in others {
-            covered &= protect_alias(g, other / BLOCK, claims.as_deref_mut());
+            pairs.push((block, other / BLOCK));
         }
-        if !covered {
+    }
+    if pairs.is_empty() {
+        return true;
+    }
+    // Collect unique alias blocks that need protection and coalesce contiguous
+    // runs so Wine takes one VirtualProtect / virtual_mutex per run instead
+    // of one per 64 KiB alias block.
+    let mut need: Vec<usize> = pairs.iter().map(|&(_, ob)| ob).collect();
+    need.sort_unstable();
+    need.dedup();
+    let mut to_protect: Vec<usize> = Vec::new();
+    for ob in need {
+        if let Some(c) = claims.as_deref_mut()
+            && !c.holds(ob)
+            && !c.try_one(ob)
+        {
+            continue;
+        }
+        g.aliased.insert(ob);
+        if g.protected.contains(ob) || g.left_alone(ob) || g.rests(ob, rest()) {
+            continue;
+        }
+        to_protect.push(ob);
+    }
+    let mut i = 0;
+    while i < to_protect.len() {
+        let run_start = to_protect[i];
+        let mut j = i + 1;
+        while j < to_protect.len() && to_protect[j] == to_protect[j - 1] + 1 {
+            j += 1;
+        }
+        let run_end = to_protect[j - 1] + 1;
+        if run_end - run_start > 1 {
+            (run_start..run_end).for_each(|b| PROTECTED.set(b));
+            let mut old = 0;
+            #[cfg(feature = "diagnostics")]
+            let started = std::time::Instant::now();
+            // SAFETY: title view memory; only its protection changes.
+            let done = unsafe {
+                VirtualProtect(
+                    (run_start * BLOCK) as *const _,
+                    (run_end - run_start) * BLOCK,
+                    PAGE_READONLY,
+                    &mut old,
+                ) != 0
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(5, (run_end - run_start) as u64);
+                tally(8, started.elapsed().as_nanos() as u64);
+            }
+            if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+                g.protected.insert_all(run_start..run_end);
+                #[cfg(feature = "diagnostics")]
+                for b in run_start..run_end {
+                    crate::faultbook::note(crate::faultbook::What::Alias, b, 0, 0);
+                }
+            } else {
+                if done {
+                    // SAFETY: restore non-RW/RO protection.
+                    unsafe {
+                        VirtualProtect(
+                            (run_start * BLOCK) as *const _,
+                            (run_end - run_start) * BLOCK,
+                            old,
+                            &mut old,
+                        );
+                    }
+                }
+                (run_start..run_end).for_each(|b| PROTECTED.clear(b));
+                for &b in &to_protect[i..j] {
+                    protect_alias(g, b, None);
+                }
+            }
+        } else {
+            protect_alias(g, run_start, None);
+        }
+        i = j;
+    }
+    let mut all = true;
+    for (block, ob) in pairs {
+        if !g.protected.contains(ob) {
             all = false;
             g.clean.remove(block);
         }
@@ -3800,6 +3915,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::shadow::write_combined_freed(at, len);
     placeholders_freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
