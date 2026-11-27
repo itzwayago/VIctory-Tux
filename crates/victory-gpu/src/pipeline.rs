@@ -70,10 +70,6 @@ pub(crate) struct Shader {
     /// A pixel program of the title's decoration bake ([`bakes`]).
     #[cfg(windows)]
     pub(crate) bakes: bool,
-    /// Temporal volumetric haze gather pass (`CS_Gather_Classified*`),
-    /// thinned when `VICTORY_THIN_SCATTER` > 1.
-    #[cfg(windows)]
-    pub(crate) scatter_gather: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -130,11 +126,6 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 bakes: bakes(bytes),
-                #[cfg(windows)]
-                scatter_gather: stage == "compute"
-                    && bytes
-                        .windows(b"CS_Gather_Classified".len())
-                        .any(|w| w == b"CS_Gather_Classified"),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })

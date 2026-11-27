@@ -3364,29 +3364,6 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        // Opt-in frame thinning for temporal volumetric haze gather
-        // (`CS_Gather_Classified*`): `VICTORY_THIN_SCATTER=2` runs it every
-        // 2nd frame while always initializing early frames. Default 1 = off.
-        static THIN_SCATTER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let thin_scatter = *THIN_SCATTER.get_or_init(|| {
-            let n = std::env::var("VICTORY_THIN_SCATTER")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(1);
-            if n > 1 {
-                tracing::info!(every = n, "thinning temporal volumetric scatter gather (VICTORY_THIN_SCATTER)");
-            }
-            n
-        });
-        if thin_scatter > 1
-            && p.stages.iter().any(|s| s.shader.scatter_gather)
-            && {
-                let f = crate::frame::current();
-                f > 1 && !f.is_multiple_of(thin_scatter)
-            }
-        {
-            return;
-        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
