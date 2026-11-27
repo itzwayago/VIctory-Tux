@@ -85,6 +85,22 @@ gamescope -f -F fsr -- gamemoderun wine victory.exe ...
 
 ---
 
-## 6. Cross-Compiling Portable Binaries
+## 6. Native PC Temporal Upscaling (`--fsr`, `--dlss`, `--native`)
+
+VIctory-Tux can replace the title's console FidelityFX passes with native PC temporal upscalers via `linux/play.sh`:
+
+- **AMD FidelityFX Super Resolution 3.1.6 / 4.1.2 (`--fsr[=quality|balanced|performance]`):**
+  - Place official FidelityFX SDK v2.4.0 signed DX12 DLLs (`amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_loader_dx12.dll`) in `<runtime>/bin/ffx/` (never commit DLLs to git), or set `VICTORY_FIDELITYFX_DIR`.
+  - On `series-s`, `--fsr` sets `VICTORY_FSR` (`quality` = 2/3, `balanced` = 1/1.7, `performance` = 0.5) and selects PC FSR 3.1.6 (supported on both NVIDIA under `vkd3d-proton` and AMD RADV).
+  - On `series-x`, `--fsr` sets `VICTORY_FSR_4K` (`3840x2160` SDR) and prefers FSR 4.1.2 with automatic 3.1.6 fallback.
+  - Stand-in host formats (`R16G16B16A16_FLOAT` used in place of `R9G9B9E5_SHAREDEXP` on NVIDIA) are automatically synchronized in `ffxDispatch` descriptions.
+- **NVIDIA DLSS Super Resolution (`--dlss[=quality|balanced|performance]`):**
+  - Place `nvngx_dlss.dll` in `<runtime>/bin/dlss/`, or set `VICTORY_DLSS_DIR`.
+  - `linux/play.sh` automatically syncs `_nvngx.dll` / `nvngx.dll` (from `/usr/lib64/nvidia/wine`) and Proton `nvapi64.dll` into the Wine prefix's `system32` and enables `VICTORY_DLSS_NO_UPDATE=1`. Falls back cleanly to FSR 3.1.6 if NGX initialization fails.
+- **Native 1.0x (`--native`):** Sets `VICTORY_RENDER_SCALE=1.0` without temporal upscaling.
+
+---
+
+## 7. Cross-Compiling Portable Binaries
 
 `linux/build.sh release` defaults to `-C target-cpu=x86-64-v3` with ThinLTO rather than `native`, ensuring binaries run cleanly on AVX2 CPUs (Haswell+, Zen 2+, Rocket Lake+) without illegal AVX-512 instructions on non-AVX-512 machines or AVX-512 downclocking on Rocket Lake. Pass `--native` only if building strictly for your local machine and you have verified no AVX-512 frequency penalty applies.
