@@ -9190,7 +9190,11 @@ impl<'a> Lower<'a> {
         if !super::shader::slot_bias_on() {
             return Ok(None);
         }
-        let word = self.slot_word(src, allow_table)?;
+        let word = if matches!(src, Source::Loaded { .. }) {
+            self.slot_word(src, allow_table)?
+        } else {
+            self.slot_word_any(src, allow_table)?
+        };
         Ok(word.map(|word| {
             let c = self.cur;
             let shift = self.s.m.i32(super::shader::VIEW_BIAS_SHIFT);
@@ -9198,6 +9202,65 @@ impl<'a> Lower<'a> {
             let mask = self.s.m.i32(0xF);
             self.s.m.bin(c, Bin::And, shifted, mask)
         }))
+    }
+
+    /// Like [`Self::slot_word`], for non-trivial heap/table descriptor sources
+    /// (`Fetched`, `Phi`, `Select`, `Lanes`, `LanePhi`) so per-slot bias
+    /// applies to every view whose host descriptor was floored to 16 bytes.
+    fn slot_word_any(&mut self, src: &Source, tables: bool) -> Result<Option<V>, Why> {
+        let leaves = src.leaves();
+        if leaves.is_empty() {
+            return Ok(None);
+        }
+        let (mut has_heap, mut has_table) = (false, false);
+        for leaf in leaves {
+            let load = match leaf {
+                Source::Loaded { load, .. } | Source::Fetched { load, .. } => load,
+                _ => return Ok(None),
+            };
+            let root = self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .map(|p| p.root);
+            match root {
+                Some(RootType::ResourceHeap) => has_heap = true,
+                Some(RootType::Table) if tables => has_table = true,
+                _ => return Ok(None),
+            }
+        }
+        let srv_slot = if has_heap {
+            super::shader::SLOT_STRIDES
+        } else if has_table {
+            super::shader::SLOT_TABLE_STRIDES
+        } else {
+            return Ok(None);
+        };
+        let slot = match src {
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            _ => self.lane_heap_index(src, false)?,
+        };
+        let c = self.cur;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let h = self.s.root_srv_handle(srv_slot);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        Ok(Some(self.as_int(f)))
     }
 
     /// The host's word for the buffer view `src` names: its stride and
@@ -9262,6 +9325,7 @@ impl<'a> Lower<'a> {
         match src {
             Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
             Source::Fetched { load, first } => self.fetched_index(*load, *first, sampler),
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, sampler, 8),
             Source::Lanes { mask, args } | Source::Select { scc: mask, args } => {
                 let [a, b] = &args[..] else {
                     return Err("a descriptor chosen per lane");

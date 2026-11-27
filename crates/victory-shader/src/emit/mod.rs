@@ -475,6 +475,60 @@ pub struct HostShader {
     pub half_views: Vec<(u8, u32)>,
 }
 
+/// Every descriptor of a root table the native program can read, as
+/// `(root_slot, descriptor_index)` (`u32::MAX` when a table is read at a
+/// computed offset or wrapped in a built descriptor); `None` when the program
+/// has a spilled user-data table or cannot be tracked conservatively.
+/// Computed on demand from `NativeProgram` without altering `HostShader` or
+/// invalidating cached shader translations (`VICTORY_TABLE_NAMED_ONLY`).
+pub fn table_reads_of(native: &NativeProgram) -> Option<Vec<(u8, u32)>> {
+    if crate::spill::is_spilled(native) {
+        return None;
+    }
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).ok()?;
+    let res = resource::track(&p, &native.layout, native.stage, None).ok()?;
+    table_reads(native, &p, &res)
+}
+
+fn table_reads(native: &NativeProgram, p: &ir::Program, res: &resource::Resources) -> Option<Vec<(u8, u32)>> {
+    let mut out = std::collections::BTreeSet::new();
+    for &(site, a) in &res.scalar {
+        let Some(rp) = native.layout.get(a.param) else { continue };
+        if rp.root != RootType::Table {
+            continue;
+        }
+        if a.dynamic.is_some() || a.offset >= 1 << 24 {
+            out.insert((rp.slot, u32::MAX));
+            continue;
+        }
+        let inst = p.blocks.get(site.0)?.insts.get(site.1)?;
+        let dwords = access_dwords(inst.name());
+        for k in a.offset / 32..=(a.offset + 4 * dwords - 1) / 32 {
+            out.insert((rp.slot, k));
+        }
+    }
+    for d in &res.descriptors {
+        for leaf in d.source.leaves() {
+            if let resource::Source::Built { address, .. } = leaf
+                && let Some(rp) = native.layout.get(address.param)
+                && rp.root == RootType::Table
+            {
+                out.insert((rp.slot, u32::MAX));
+            }
+        }
+    }
+    Some(out.into_iter().collect())
+}
+
+fn access_dwords(name: &str) -> u32 {
+    for (suffix, n) in [("x16", 16), ("x8", 8), ("x4", 4), ("x3", 3), ("x2", 2)] {
+        if name.contains(suffix) {
+            return n;
+        }
+    }
+    if name.contains("dword") || name.contains("byte") || name.contains("short") { 1 } else { 16 }
+}
+
 impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.

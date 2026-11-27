@@ -226,17 +226,19 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let primary = programs.into_iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    });
+    let reads = if crate::draw::table_named_only_on() {
+        primary.as_ref().and_then(victory_shader::emit::table_reads_of)
+    } else {
+        None
+    };
+    let used = primary.map(|p| p.used).unwrap_or_default();
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, reads.as_deref());
     Ok(Translated {
         host,
         threads,

@@ -189,6 +189,9 @@ pub(crate) struct HostHeap {
     /// waits in the queue ([`keep_views`], [`keep_shown`]); given up when the
     /// card has no room ([`HostHeap::yield_kept_views`]).
     keeping: Mutex<std::collections::BTreeSet<u32>>,
+    /// Atomic mirror of `keeping.len()` so `keep()` skips the global lock on
+    /// empty sets and dynamic slots.
+    keeping_count: std::sync::atomic::AtomicUsize,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Taken)>,
@@ -1104,6 +1107,13 @@ impl Queued {
         let word = self.0.get(slot as usize / 64);
         word.is_none_or(|w| w.load(std::sync::atomic::Ordering::SeqCst) >> (slot % 64) & 1 != 0)
     }
+
+    /// Whether `slot` is known to be in the queue (false when past the bitmap).
+    fn is_set(&self, slot: u32) -> bool {
+        self.0
+            .get(slot as usize / 64)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::SeqCst) >> (slot % 64) & 1 != 0)
+    }
 }
 
 /// Slots due of a [`TextureQueue`], of those looked at before and of the
@@ -1836,17 +1846,36 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// sets the most). 2^18 ran out in the title's bigger places (session
 /// play-1125-0127: 27,000 to 35,000 tables a frame, up to 3,285 of them
 /// refused, with 2,639 indirect draws and dispatches).
+fn dynamic_slots_capped(null: u32, asked: Option<u32>) -> u32 {
+    if null == 0 {
+        return DYNAMIC;
+    }
+    let max_half = (null / 2).max(DYNAMIC);
+    asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, max_half)
+}
+
 fn dynamic_slots(count: u32, null: u32) -> u32 {
-    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_DYNAMIC_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        static CAPPED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        return *CAPPED.get_or_init(|| {
+            let slots = dynamic_slots_capped(null, asked);
+            if slots != DYNAMIC {
+                tracing::info!(
+                    slots,
+                    title_in_place = null.saturating_sub(slots),
+                    "expanded dynamic descriptor slots on capped view heap (VICTORY_DYNAMIC_SLOTS)"
+                );
+            }
+            slots
+        });
     }
+    let most = asked.unwrap_or(DYNAMIC << 2);
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
@@ -1976,6 +2005,7 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             keeping: Mutex::default(),
+            keeping_count: std::sync::atomic::AtomicUsize::new(0),
             next: Mutex::new((0, Taken::new(extra as usize))),
             released: Condvar::new(),
             timed_out_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -2190,15 +2220,16 @@ impl HostHeap {
         self.count
     }
 
-    /// Writes the packed stride/kind/bias word for slot `index` (title or
-    /// dynamic) into [`HostHeap::strides`].
-    fn write_stride(&self, index: u32, word: u32) {
+    /// Writes the packed stride/kind/bias word and view title address for slot
+    /// `index` (title or dynamic) into [`HostHeap::strides`].
+    fn write_stride_view(&self, index: u32, word: u32, view: Option<&View>) {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is one the slot had).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            write_view_address(*data, index, view);
         }
     }
 
@@ -2209,7 +2240,7 @@ impl HostHeap {
     pub(crate) fn dynamic_word(&self, index: u32, view: Option<&View>) {
         if index >= self.count {
             let word = view.map_or(0, |v| view_stride_word_biased(v, 0));
-            self.write_stride(index, word);
+            self.write_stride_view(index, word, view);
         }
     }
 
@@ -2824,7 +2855,15 @@ impl HostHeap {
     /// textures held by slots waiting for a newer view so the sweep can reclaim
     /// their VRAM.
     pub(crate) fn yield_kept_views(&self) -> u64 {
-        let slots = std::mem::take(&mut *self.keeping.lock().unwrap_or_else(|e| e.into_inner()));
+        if self.keeping_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let slots = {
+            let mut keeping = self.keeping.lock().unwrap_or_else(|e| e.into_inner());
+            let slots = std::mem::take(&mut *keeping);
+            self.keeping_count.store(0, std::sync::atomic::Ordering::Relaxed);
+            slots
+        };
         if slots.is_empty() {
             return 0;
         }
@@ -2843,7 +2882,7 @@ impl HostHeap {
     /// How many slots currently keep showing an older texture while a newer
     /// view waits in the queue.
     pub(crate) fn keeping_now(&self) -> usize {
-        self.keeping.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.keeping_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Makes host slot `index` null again, as it is before its view is
@@ -2945,11 +2984,12 @@ impl HostHeap {
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
         // (A slot is written by one thread at a time.)
-        if !(texture && !read_now) && !self.queued.may(index) {
+        let keeps = texture && !read_now;
+        if (!keeps && !self.queued.may(index)) || (keeps && seen && self.queued.is_set(index)) {
             return;
         }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        if texture && !read_now {
+        if keeps {
             let due = if lately && !seen {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
@@ -3077,9 +3117,13 @@ impl HostHeap {
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            for &(slot, _) in &stale {
-                textures.remove(slot);
+            if stale.iter().any(|&(slot, _)| self.queued.may(slot)) {
+                let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                for &(slot, _) in &stale {
+                    if self.queued.may(slot) {
+                        textures.remove(slot);
+                    }
+                }
             }
         }
         let stride = view.and_then(view_stride);
@@ -3088,11 +3132,19 @@ impl HostHeap {
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
             // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
+            // dword, either value is one the slot had). Preserve the previous
+            // bias bits while updating metadata for a live view so early returns
+            // (`keep_views` / `show_new_later`) never clobber a slot's bias.
             unsafe {
-                (*data as *mut u32)
-                    .add(index as usize)
-                    .write_volatile((stride.unwrap_or(0) & victory_shader::emit::VIEW_STRIDE_BITS) | kind)
+                let ptr = (*data as *mut u32).add(index as usize);
+                let prev_bias = if view.is_some() && slot_bias_on() {
+                    ptr.read_volatile() & victory_shader::emit::VIEW_BIAS_MASK
+                } else {
+                    0
+                };
+                ptr.write_volatile(
+                    (stride.unwrap_or(0) & victory_shader::emit::VIEW_STRIDE_BITS) | kind | prev_bias,
+                );
             };
             write_view_address(*data, index, view);
         }
@@ -3180,16 +3232,19 @@ impl HostHeap {
         } else {
             0
         };
-        self.write_stride(index, word);
+        self.write_stride_view(index, word, kept.is_some().then_some(view));
         self.keep(index, kept.flatten());
     }
 
-    /// Makes slot `index` (a dynamic one) the view the record `words` names,
-    /// from this thread's descriptor of it if the recording `recording` has
-    /// made one, else as [`HostHeap::make_at`] does, and keeps that
-    /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    /// Batched variant of [`HostHeap::make_listed`]: appends descriptor copies
+    /// to `batch` so a whole dynamic table flushes in one `CopyDescriptors` call.
+    pub(crate) fn make_listed_batched(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        batch: &mut CopyBatch,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3223,10 +3278,26 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, kept, stride_word, listed });
             }
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            self.write_stride(index, made.stride_word);
+            if batch.batched {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(index as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                batch.push(self.cpu(index), views.slot(made.at));
+            } else {
+                self.copy_from(index, views.slot(made.at));
+            }
+            self.write_stride_view(index, made.stride_word, Some(&made.view));
             if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                if batch.batched {
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(written) = self.written.get((self.raw + index) as usize) {
+                        written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    batch.push(self.cpu(self.raw + index), views.slot(made.at + 1));
+                } else {
+                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                }
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
@@ -3302,10 +3373,13 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        if kept_views_yield() {
+        if index < self.count
+            && kept_views_yield()
+            && self.keeping_count.load(std::sync::atomic::Ordering::Relaxed) != 0
+        {
             let mut keeping = self.keeping.lock().unwrap_or_else(|e| e.into_inner());
-            if !keeping.is_empty() {
-                keeping.remove(&index);
+            if keeping.remove(&index) {
+                self.keeping_count.store(keeping.len(), std::sync::atomic::Ordering::Relaxed);
             }
         }
         let Some(slot) = self.kept.get(index as usize) else {
@@ -3770,7 +3844,10 @@ impl HostHeap {
                 if kin == Kin::Same {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if kept_views_yield() {
-                        self.keeping.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+                        let mut keeping = self.keeping.lock().unwrap_or_else(|e| e.into_inner());
+                        if keeping.insert(index) {
+                            self.keeping_count.store(keeping.len(), std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                     drop(held);
                     self.unmake_stale(index, stale);
@@ -3784,7 +3861,10 @@ impl HostHeap {
                     rewritten(kin, kept);
                     if kept {
                         if kept_views_yield() {
-                            self.keeping.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+                            let mut keeping = self.keeping.lock().unwrap_or_else(|e| e.into_inner());
+                            if keeping.insert(index) {
+                                self.keeping_count.store(keeping.len(), std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                         drop(held);
                         self.unmake_stale(index, stale);
@@ -3855,7 +3935,7 @@ impl HostHeap {
                 self.put(index);
             }
             if kept.is_some() && !self.sampler {
-                self.write_stride(index, view_stride_word_biased(&view, bias));
+                self.write_stride_view(index, view_stride_word_biased(&view, bias), Some(&view));
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
@@ -6992,6 +7072,15 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(raw_window_biased(2, 0, 4, 4, false), None);
         assert_eq!(raw_window_biased(0, 0, 4, 2, false), None);
     }
+
+    #[test]
+    fn dynamic_slots_capped_honors_env_within_half_heap() {
+        assert_eq!(dynamic_slots_capped(0, Some(524_288)), DYNAMIC);
+        assert_eq!(dynamic_slots_capped(999_999, None), DYNAMIC);
+        assert_eq!(dynamic_slots_capped(999_999, Some(524_288)), 499_999);
+        assert_eq!(dynamic_slots_capped(999_999, Some(1)), DYNAMIC);
+        assert_eq!(dynamic_slots_capped(999_999, Some(384_000)), 384_000);
+    }
 }
 
 /// What is known of a record a list's tables hold, in that recording of the
@@ -7090,4 +7179,76 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// Whether listed descriptor copies for a dynamic table are batched into one
+/// `CopyDescriptors` call (`VICTORY_LIST_BATCH=0`: one `CopyDescriptorsSimple`
+/// per slot).
+pub(crate) fn list_batch() -> bool {
+    crate::toggled!("VICTORY_LIST_BATCH")
+}
+
+/// Per-table batch of single-descriptor copies from `ListViews` into a host heap.
+#[derive(Default)]
+pub(crate) struct CopyBatch {
+    dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    pub(crate) batched: bool,
+}
+
+impl CopyBatch {
+    pub(crate) fn with<R>(batched: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        thread_local! {
+            static SPARE: std::cell::RefCell<CopyBatch> = const {
+                std::cell::RefCell::new(CopyBatch { dsts: Vec::new(), srcs: Vec::new(), batched: true })
+            };
+        }
+        SPARE.with(|cell| {
+            let mut batch = cell.borrow_mut();
+            batch.dsts.clear();
+            batch.srcs.clear();
+            batch.batched = batched;
+            let r = f(&mut batch);
+            batch.flush();
+            r
+        })
+    }
+
+    fn push(&mut self, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.dsts.push(dst);
+        self.srcs.push(src);
+    }
+
+    pub(crate) fn flush(&mut self) {
+        let n = self.dsts.len();
+        if n == 0 {
+            return;
+        }
+        if let Some(host) = host() {
+            // SAFETY: every dst lies in our shader-visible heap and every src in
+            // this thread's non-shader-visible `ListViews` heap, both live here.
+            unsafe {
+                if n == 1 {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        self.dsts[0],
+                        self.srcs[0],
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                } else {
+                    host.device.CopyDescriptors(
+                        n as u32,
+                        self.dsts.as_ptr(),
+                        None,
+                        n as u32,
+                        self.srcs.as_ptr(),
+                        None,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+        }
+        self.dsts.clear();
+        self.srcs.clear();
+    }
 }

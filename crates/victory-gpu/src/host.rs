@@ -175,12 +175,17 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(82) {
-        (KEPT_MS, u64::MAX)
-    } else if used < share(90) {
-        (IDLE_MS, used - share(78))
+    let (low, high, target) = if crate::resource::aggressive_vram_evict() {
+        (82, 90, 78)
     } else {
-        (SHORT_MS, used - share(78))
+        (88, 95, 85)
+    };
+    if used < share(low) {
+        (KEPT_MS, u64::MAX)
+    } else if used < share(high) {
+        (IDLE_MS, used - share(target))
+    } else {
+        (SHORT_MS, used - share(target))
     }
 }
 
@@ -1328,7 +1333,7 @@ pub(crate) struct HostList {
         Mutex<std::collections::HashMap<usize, (u64, std::sync::Arc<crate::resource::HostTexture>)>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    prelude: PreludeSlot,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1373,6 +1378,58 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// Idle prelude allocator/list pairs recycled across dropped `HostList`s so
+/// command-allocator memory stays bounded (`VICTORY_MAX_PRELUDES`, default 64).
+struct PreludePool(Vec<Prelude>);
+// SAFETY: D3D12 command allocators and closed command lists are free-threaded.
+unsafe impl Send for PreludePool {}
+
+static PRELUDE_IDLE: Mutex<PreludePool> = Mutex::new(PreludePool(Vec::new()));
+
+const PRELUDE_IDLE_MOST: usize = 64;
+
+fn max_preludes() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var_os("VICTORY_MAX_PRELUDES")
+            .and_then(|v| v.to_string_lossy().trim().parse().ok())
+            .unwrap_or(PRELUDE_IDLE_MOST)
+    })
+}
+
+struct PreludeSlot {
+    inner: OnceLock<Option<Prelude>>,
+}
+
+impl PreludeSlot {
+    fn new() -> Self {
+        Self { inner: OnceLock::new() }
+    }
+
+    fn set(&self, prelude: Option<Prelude>) -> Result<(), Option<Prelude>> {
+        self.inner.set(prelude)
+    }
+
+    fn get_or_init<F>(&self, f: F) -> Option<&Prelude>
+    where
+        F: FnOnce() -> Option<Prelude>,
+    {
+        self.inner.get_or_init(f).as_ref()
+    }
+}
+
+impl Drop for PreludeSlot {
+    fn drop(&mut self) {
+        let old = std::mem::replace(&mut self.inner, OnceLock::new());
+        if let Some(prelude) = old.into_inner().flatten() {
+            let mut idle = PRELUDE_IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.0.len() < max_preludes() {
+                idle.0.push(prelude);
+            }
+        }
+    }
+}
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -2008,8 +2065,9 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them.
-const SPARE_MOST: u64 = 128 << 20;
+/// The most bytes of chunks kept while no list holds them, unless
+/// `VICTORY_SCRATCH_SPARE_MB` says otherwise ([`spare_most`]).
+const SPARE_MOST: u64 = 256 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
@@ -2060,28 +2118,61 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+/// A scratch chunk of `size` bytes or more: one kept ([`SPARE`]) or a new
+/// one; and its size.
+///
+/// A small first chunk ([`SCRATCH_FIRST`]) asked for while none of them is
+/// kept reuses a kept 4 MiB chunk instead of allocating and freeing upload
+/// buffers per frame when the pool holds 4 MiB chunks.
+fn take_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+    if scratch_pool() {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = spare.take(size).map(|c| (c, size)).or_else(|| {
+            let any = size == SCRATCH_FIRST && scratch_any_size();
+            any.then(|| spare.take(SCRATCH_CHUNK).map(|c| (c, SCRATCH_CHUNK)))
+                .flatten()
+        });
+        if let Some((chunk, size)) = kept {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            return Some((chunk, size));
+        }
     }
     let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    Some(Chunk {
-        buffer,
-        data: data as usize,
+    Some((
+        Chunk {
+            buffer,
+            data: data as usize,
+        },
+        size,
+    ))
+}
+
+/// Whether a list's small first chunk may reuse a kept 4 MiB one
+/// (`VICTORY_SCRATCH_ANY_SIZE`, on by default; `=0`: exact size only).
+fn scratch_any_size() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_ANY_SIZE").is_none_or(|v| v != "0"))
+}
+
+/// The most bytes of scratch chunks kept while no list holds them:
+/// [`SPARE_MOST`], or `VICTORY_SCRATCH_SPARE_MB`.
+fn spare_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(SPARE_MOST, |mb| mb << 20)
     })
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
+/// or dropped): kept for the next list, or freed past [`spare_most`] and
 /// without the pool.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
@@ -2092,7 +2183,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+                    SPARE_KEPT.max(spare_most())
+                } else {
+                    spare_most()
+                };
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -2114,24 +2209,81 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Lets go of the scratch chunks kept idle, when the system is short of
-/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
+/// Shared (`L0` `WRITE_BACK`, UAV-capable) upload chunks no list holds,
+/// reused by [`HostList::upload`] when [`card_steps`] fills buffers on the GPU.
+static SHARED_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+fn shared_spare_limit(scratch_on: bool, critical: bool, pressured: bool, limited_ram: bool) -> u64 {
+    if !scratch_on || critical {
+        0
+    } else if pressured {
+        16 << 20
+    } else if limited_ram {
+        48 << 20
+    } else {
+        192 << 20
+    }
+}
+
+fn take_shared_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    if scratch_pool()
+        && let Some(chunk) = SHARED_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+    {
+        return Some(chunk);
+    }
+    let (buffer, data) = host.shared_buffer(size)?;
+    name(&buffer, || format!("list shared upload {size:#x}"));
+    Some(Chunk {
+        buffer,
+        data: data as usize,
+    })
+}
+
+fn give_shared_chunks(chunks: Vec<(Chunk, u64)>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = SHARED_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let limit = shared_spare_limit(
+            scratch_pool(),
+            crate::residency::critical_commit(),
+            crate::residency::pressured(),
+            crate::residency::limited_host_ram(),
+        );
+        for (chunk, size) in chunks {
+            if let Some(chunk) = spare.give(chunk, size, limit) {
+                freed.push(chunk);
+            }
+        }
+    }
+    // Freed outside the lock.
+    drop(freed);
+}
+
+/// Lets go of the scratch and shared upload chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
         spare.bytes = 0;
         std::mem::take(&mut spare.kept)
     };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    if !freed.is_empty() {
+        let count = freed.len() as u64;
+        let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+        drop(freed);
+    }
+    let shared_freed: Vec<(Chunk, u64)> = {
+        let mut spare = SHARED_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
+    drop(shared_freed);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -2550,8 +2702,11 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
-    /// Standalone upload footprints kept through this list's fence (movie planes).
+    /// Standalone upload footprints kept through this list's fence (movie planes and <=8 MiB pooled uploads).
     plane_uploads: Vec<(Chunk, u64)>,
+    /// Shared (`L0` `WRITE_BACK`, UAV-capable) upload buffers kept through
+    /// this list's fence when [`card_steps`] fills buffers on the GPU.
+    shared_uploads: Vec<(Chunk, u64)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2632,6 +2787,7 @@ impl Deferred {
 impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
+        give_shared_chunks(std::mem::take(&mut self.shared_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -4611,6 +4767,9 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        if let Some(prelude) = PRELUDE_IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.pop() {
+            return Some(prelude);
+        }
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
@@ -4645,7 +4804,7 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude = OnceLock::new();
+            let prelude = PreludeSlot::new();
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
             }
@@ -5488,15 +5647,16 @@ impl Host {
                     }
                 }
                 let mut notes = land::Notes::default();
+                let mut merged = 0;
                 for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
-                    let addressed: Vec<(usize, usize, usize)> =
-                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                    let addressed = run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize));
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    merged += unsafe { run[0].0.land_card(addressed, after, &mut notes) };
                 }
                 notes.flush();
+                put.fetch_add(merged, Ordering::Relaxed);
                 land::spent(land::stat::CARD_ALL, working);
             });
             land::count(land::stat::JOBS, jobs.len() as u64);
@@ -7395,10 +7555,21 @@ impl HostList {
             return;
         }
         let mut deferred = self.deferred();
-        if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize)
-            && let Some(target) = crate::texback::Target::new(resource)
-        {
-            deferred.back_wanted.push(target);
+        // A target whose ticket went stale (the title reused or remapped the
+        // memory it tiles into) must be re-registered, or the read-back
+        // would be dropped as one of memory the texture no longer holds.
+        let existing = deferred
+            .back_wanted
+            .iter_mut()
+            .find(|target| target.owner() == resource as usize);
+        match existing {
+            Some(entry) if !entry.fresh() => {
+                if let Some(target) = crate::texback::Target::new(resource) {
+                    *entry = target;
+                }
+            }
+            None => deferred.back_wanted.extend(crate::texback::Target::new(resource)),
+            Some(_) => {}
         }
     }
 
@@ -7498,7 +7669,6 @@ impl HostList {
         let Some((allocator, list)) = self
             .prelude
             .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
@@ -7579,6 +7749,8 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.plane_uploads.is_empty()
+                && deferred.shared_uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -7779,15 +7951,27 @@ impl HostList {
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset (power-of-two pooled up to 8 MiB to avoid per-frame buffer churn).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
-        Some((buffer, data))
+        let bucket = size.max(4096).next_power_of_two();
+        if bucket > (8 << 20) || !scratch_pool() {
+            // With [`card_steps`] the card may be the one that fills it.
+            let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+            name(&buffer, || format!("list upload {size:#x}"));
+            self.deferred().hold_upload(buffer.clone(), size);
+            return Some((buffer, data));
+        }
+        if card_steps::stage() > 1 {
+            let chunk = take_shared_chunk(host, bucket)?;
+            let (buffer, data) = (chunk.buffer.clone(), chunk.data as *mut u8);
+            self.deferred().shared_uploads.push((chunk, bucket));
+            Some((buffer, data))
+        } else {
+            let (chunk, kept_size) = take_chunk(host, bucket)?;
+            let (buffer, data) = (chunk.buffer.clone(), chunk.data as *mut u8);
+            self.deferred().plane_uploads.push((chunk, kept_size));
+            Some((buffer, data))
+        }
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
@@ -7830,7 +8014,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let (chunk, size) = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -8133,11 +8317,11 @@ impl HostList {
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let chunk = take_chunk(host()?, size)?;
+        let (chunk, kept_size) = take_chunk(host()?, size)?;
         let source = chunk.buffer.clone();
         let destination = chunk.data;
         let mut deferred = self.deferred();
-        deferred.plane_uploads.push((chunk, size));
+        deferred.plane_uploads.push((chunk, kept_size));
         deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
         Some(source)
     }
@@ -10158,6 +10342,7 @@ impl Meter {
                 if crate::shadow::cards() {
                     let per_frame = |i: usize| card[i] as f64 / frames;
                     let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+                    crate::draw::table_named_only_line(frames);
                     tracing::info!(
                         "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                          {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
@@ -11579,7 +11764,7 @@ mod refresh_tests {
                         crate::land::each(parts.len(), &|i| {
                             let mut notes = crate::land::Notes::default();
                             // SAFETY: the bytes of `now`; each piece once.
-                            unsafe { c.shadow.land_card(parts[i], after, &mut notes) };
+                            unsafe { c.shadow.land_card(parts[i].iter().copied(), after, &mut notes) };
                             notes.flush();
                         });
                         for &(from, to) in &ranges {
@@ -11882,7 +12067,7 @@ mod refresh_tests {
                             pieces.iter().map(|p| (p * PAGE + 8, (p + 1) * PAGE - 8, now.as_ptr() as usize)).collect();
                         let mut notes = crate::land::Notes::default();
                         // SAFETY: the bytes of `now`; nothing else lands here.
-                        unsafe { lands.land_card(&pieces, 0, &mut notes) };
+                        unsafe { lands.land_card(pieces.iter().copied(), 0, &mut notes) };
                         notes.flush();
                     }
                     started.elapsed().as_secs_f64() * 1e3
@@ -12075,11 +12260,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 81 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down to 78 %.
-        let (ms, bytes) = vram_keep(100 * gib, 85 * gib);
-        assert_eq!((ms, bytes), (5_000, 7 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 42 * gib));
+        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
+        // Past it: the longest idle ones, enough to come down to 85 %.
+        let (ms, bytes) = vram_keep(100 * gib, 91 * gib);
+        assert_eq!((ms, bytes), (5_000, 6 * gib));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
     }
 

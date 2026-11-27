@@ -59,6 +59,39 @@ fn leave_out_names() -> &'static [Vec<u8>] {
     })
 }
 
+/// Ray-tracing shaders and ray-request feeders skipped when `VICTORY_SKIP_RT=1`
+/// and hardware RT is off (`VICTORY_BVH_BUILDER != 1`), preventing unnecessary
+/// compilation, dispatch, and RT-only host texture/UAV allocations.
+const RT_SKIP_PATTERNS: &[&[u8]] = &[
+    b"CS_ScreenProbes_ActivateRays",
+    b"CS_ScreenProbes_EvaluateRayRequests",
+    b"CS_SortRayTiles",
+    b"CS_Primary_RegisterAllocationRequests",
+    b"TraceRays_BVH",
+    b"RTShadowTrace",
+    b"RTDistantShadowTrace",
+    b"RTDistantLODLightShadow",
+    b"TraceShadowRays",
+    b"RaytraceShadows",
+    b"RaytraceVBuffer",
+    b"IrradianceCache_ShadowTrace",
+    b"ShadowRaytracing",
+    b"CollisionRaytraced",
+    b"PPR_Raytrace",
+];
+
+fn skip_rt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SKIP_RT").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1");
+        if on {
+            tracing::info!("VICTORY_SKIP_RT=1: skipping unused ray-tracing compute passes and their allocations");
+        }
+        on
+    })
+}
+
 fn left_out_reason(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     let hashes = leave_out_hashes();
     if !hashes.is_empty() && shaders.iter().any(|s| hashes.contains(&s.hash)) {
@@ -73,6 +106,15 @@ fn left_out_reason(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         })
     {
         return Some("matched VICTORY_LEAVE_OUT_NAMES");
+    }
+    if skip_rt_enabled()
+        && shaders.iter().any(|s| {
+            RT_SKIP_PATTERNS
+                .iter()
+                .any(|pat| s.container.windows(pat.len()).any(|w| w == *pat))
+        })
+    {
+        return Some("skipped by VICTORY_SKIP_RT=1");
     }
     None
 }
