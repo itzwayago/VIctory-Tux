@@ -1845,9 +1845,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`VICTORY_TEXTURE_SPILL=0`: local only) so 8 GB cards do not leave
         // faces and clothes black when local budget fills.
         Some([budget, used, shared_budget, shared_used]) => {
-            let effective = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
+            // Once real VRAM crosses 88% of budget, do not subtract fragmented
+            // pool slack (`texture_room`) from `used`, so eviction kicks in
+            // before textures spill across PCIe into system RAM.
+            let effective = if used >= budget / 100 * 88 {
+                used + crate::shadow::card_room_kept() + targets_room_kept()
+            } else {
+                used.saturating_sub(crate::pool::texture_room())
+                    + crate::shadow::card_room_kept()
+                    + targets_room_kept()
+            };
             let own = budget / 100 * room_percent();
             if effective < own {
                 true
@@ -1878,7 +1885,7 @@ fn default_targets_room_bytes(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         if let Some(mb) = std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
@@ -1890,9 +1897,45 @@ pub(crate) fn targets_room_kept() -> u64 {
         let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
         default_targets_room_bytes(budget)
     });
+    static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let settle = *SETTLE.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(20_000)
+    });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    // Track when target allocations last grew by 64 MiB so the reserve is
+    // released once the world's targets have settled.
+    static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = crate::host::now_ms();
+    let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
+    let (last, since) = targets_seen(last, since, targets, now);
+    GREW[0].store(last, Relaxed);
+    GREW[1].store(since, Relaxed);
+    targets_kept(most, targets, now.saturating_sub(since), settle)
+}
+
+#[cfg(any(windows, test))]
+fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
+    const STEP: u64 = 64 << 20;
+    if targets >= last.saturating_add(STEP) {
+        (targets, now)
+    } else if targets.saturating_add(STEP) <= last {
+        (targets, since)
+    } else {
+        (last, since)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
+    if settle > 0 && targets >= most / 2 && still_ms >= settle {
+        0
+    } else {
+        most.saturating_sub(targets)
+    }
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2216,11 +2259,16 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
+        _ if crate::residency::on() && crate::residency::pressured() => (5_000, u64::MAX),
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            let effective = if used >= budget / 100 * 88 {
+                used + crate::shadow::card_room_kept() + targets_room_kept()
+            } else {
+                used.saturating_sub(crate::pool::texture_room())
+                    + crate::shadow::card_room_kept()
+                    + targets_room_kept()
+            };
+            crate::host::vram_keep(budget, effective)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
