@@ -440,13 +440,13 @@ fn in_place_order() -> bool {
     crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER")
 }
 
-/// With [`in_place_order`]: `VICTORY_PORT_CONSTANTS_ORDER_ALONE=1` clamps
-/// every in-place indirect execution alone; unset or `=0` (default) shares
-/// a batch opened after the last shader write/copy so consecutive draws do not
-/// pay per-draw clamp dispatches and UAV barriers.
+/// With [`in_place_order`]: such executions never in a batch (unset or
+/// `VICTORY_PORT_CONSTANTS_ORDER_ALONE=1` clamps every in-place indirect
+/// execution alone). `=0` shares a batch opened after the last shader
+/// write/copy.
 fn in_place_alone() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_ALONE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_ALONE").is_none_or(|v| v != "0"))
 }
 
 /// Since the last line: indirect executions with arguments in place, those

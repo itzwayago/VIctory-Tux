@@ -178,7 +178,7 @@ fn parse_floor(set: &str) -> f32 {
 }
 
 /// Maximum multiple of the estimate kept from the title's own diffuse resolve
-/// (`VICTORY_AMBIENT_MOST=<multiple>`, default `2.0`).
+/// (`VICTORY_AMBIENT_MOST=<multiple>`, default `4.0`).
 fn most_bound() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -186,7 +186,7 @@ fn most_bound() -> f32 {
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 1.0)
-            .unwrap_or(2.0)
+            .unwrap_or(4.0)
     })
 }
 
@@ -384,9 +384,9 @@ void keep(uint3 at : SV_DispatchThreadID) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        // Softly compress direct-sun hotspots so white surfaces in sunlight
-        // cannot self-bounce into bloom feedback, while dim rooms stay linear.
-        sum += c / (1.0 + dot(c, LUMA) / 6.0);
+        // Softly compress direct-sun hotspots above luma 1.0 so white surfaces
+        // cannot self-bounce into bloom feedback, while keeping dim/normal scenes linear.
+        sum += c / (1.0 + max(dot(c, LUMA) - 1.0, 0.0) / 16.0);
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
@@ -673,7 +673,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // Keep full floor_frac in dim interiors and a gentler crease-modulated sky
     // bounce floor outdoors so shaded backs of characters never crush to black.
     if (floor_frac > 0.0) {
-        float outdoor_floor = 0.55 * lerp(0.55, 1.0, open);
+        float outdoor_floor = 0.72 * lerp(0.65, 1.0, open);
         float floor_scale = lerp(outdoor_floor, 1.0, dark_room);
         found = max(found, cells[CELLS].rgb * (floor_frac * level * floor_scale));
     }
@@ -681,6 +681,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 was = unpack(light[p]);
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // Bluer probe-memory garbage left as faint violet above (sky keeps green
+    // above 0.4x blue and sunsets keep blue low, so neither is touched).
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
