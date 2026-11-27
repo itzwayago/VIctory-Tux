@@ -3015,10 +3015,12 @@ impl State {
             };
             let mut partly = None;
             let mut there = None;
+            let mut placed_len = None;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                placed_len = Some(len);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -3102,7 +3104,7 @@ impl State {
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
             let shows_other = !baking
-                && crate::resource::held_only()
+                && placed_len.map_or_else(crate::resource::held_only, crate::resource::held_only_for_bytes)
                 && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
