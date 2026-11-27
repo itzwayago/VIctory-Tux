@@ -165,6 +165,13 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
+/// Opt-in stricter VRAM eviction watermarks (`VICTORY_VRAM_STRICT_EVICT=1`).
+/// Off by default on 8 GB GPUs without mip-drop to avoid texture-pool churn.
+pub(crate) fn vram_strict_evict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_STRICT_EVICT").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
@@ -173,12 +180,17 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(82) {
-        (KEPT_MS, u64::MAX)
-    } else if used < share(90) {
-        (IDLE_MS, used - share(78))
+    let (low, high, target) = if vram_strict_evict() {
+        (82, 90, 78)
     } else {
-        (SHORT_MS, used - share(78))
+        (88, 95, 85)
+    };
+    if used < share(low) {
+        (KEPT_MS, u64::MAX)
+    } else if used < share(high) {
+        (IDLE_MS, used - share(target))
+    } else {
+        (SHORT_MS, used - share(target))
     }
 }
 
@@ -12017,11 +12029,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 81 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down to 78 %.
-        let (ms, bytes) = vram_keep(100 * gib, 85 * gib);
-        assert_eq!((ms, bytes), (5_000, 7 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 42 * gib));
+        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
+        // Past it: the longest idle ones, enough to come down to 85 %.
+        let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
+        assert_eq!((ms, bytes), (5_000, 5 * gib));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
     }
 

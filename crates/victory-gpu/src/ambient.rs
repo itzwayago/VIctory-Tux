@@ -178,7 +178,7 @@ fn parse_floor(set: &str) -> f32 {
 }
 
 /// Maximum multiple of the estimate kept from the title's own diffuse resolve
-/// (`VICTORY_AMBIENT_MOST=<multiple>`, default `4.0`).
+/// (`VICTORY_AMBIENT_MOST=<multiple>`, default `2.0`).
 fn most_bound() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -186,8 +186,23 @@ fn most_bound() -> f32 {
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 1.0)
-            .unwrap_or(4.0)
+            .unwrap_or(2.0)
     })
+}
+
+/// Whether `place` + `gather` are shared across `Role::Resolve` and
+/// `Role::Miss` within the same title frame (`VICTORY_AMBIENT_GATHER_ONCE=0`
+/// runs them independently on every role).
+fn gather_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_GATHER_ONCE").is_none_or(|v| v != "0"))
+}
+
+/// Whether `gather` samples every other radiance cell in a checkerboard pattern
+/// (`VICTORY_AMBIENT_HALF_GATHER=0` visits all 2304 cells per grid point).
+fn half_gather() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_HALF_GATHER").is_none_or(|v| v != "0"))
 }
 
 /// Whether the stand-in is on: set (diffuse or specular), and the title's
@@ -259,11 +274,11 @@ fn settle() -> Option<Settle> {
     *SET.get_or_init(|| {
         // Default on (250 ms, jump factor 3: reports/LIGHT-POPIN.md); `0`
         // gives the old 0.04 of the way a frame.
-        let set = std::env::var("VICTORY_AMBIENT_SETTLE").unwrap_or_else(|_| "250,3".to_owned());
+        let set = std::env::var("VICTORY_AMBIENT_SETTLE").unwrap_or_else(|_| "250,3,1.5".to_owned());
         let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok());
         let ms = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
         let jump = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0);
-        let fresh = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        let fresh = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(1.5);
         tracing::info!(
             ms,
             jump,
@@ -410,7 +425,12 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+#ifdef HALF_GATHER
+    uint start_cell = (at.x ^ at.y) & 1u;
+    for (uint i = start_cell; i < CELLS; i += 2u) {
+#else
     for (uint i = 0; i < CELLS; i++) {
+#endif
         float4 c = cells[CELLS + 1 + i];
         float3 L = cells[i].rgb;
         float3 d = c.xyz - p;
@@ -501,12 +521,21 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    float room_luma = dot(cells[CELLS].rgb, LUMA);
+    // Only lift crushed reflections in dim rooms; outdoors in bright daylight
+    // we cap over-bright misses without injecting extra HDR energy into bloom.
+    float dark_room = saturate(1.0 - room_luma * 1.2);
+    if (floor_frac > 0.0 && dark_room > 0.0) {
+        found = max(found, cells[CELLS].rgb * (floor_frac * level * dark_room));
+    }
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, constant);
+    float want = dot(found, LUMA);
+    float3 capped = was * min(1.0, want / max(has, 1e-6));
+    float3 lifted = lerp(capped, found, dark_room);
+    reflected[at.xy] = lerp(lifted, capped, constant);
 }
 #endif
 
@@ -617,9 +646,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    if (floor_frac > 0.0) {
-        found = max(found, cells[CELLS].rgb * (floor_frac * level));
+    float dark_room = saturate(1.0 - dot(cells[CELLS].rgb, LUMA) * 1.2);
+    if (floor_frac > 0.0 && dark_room > 0.0) {
+        found = max(found, cells[CELLS].rgb * (floor_frac * level * dark_room));
     }
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
@@ -692,7 +723,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
+    let gather_part = if half_gather() { "GATHER\n#define HALF_GATHER" } else { "GATHER" };
+    let gather = pipeline(gather_part, s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let hold = pipeline("HOLD", s!("hold"))?;
@@ -743,6 +775,9 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Last title frame whose `place` + `gather` grid was built, so `Role::Resolve`
+/// and `Role::Miss` share one gather pass per frame.
+static GATHERED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
@@ -930,14 +965,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Resolve => {
                 if constant == 0.0 || air() > 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    let frame = crate::frame::current();
+                    if !gather_once() || GATHERED_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                        run(&pass.place, 8, 9, 1);
+                        run(&pass.gather, 20, 45, 1);
+                    }
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                let frame = crate::frame::current();
+                if !gather_once() || GATHERED_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
+                }
                 run(&pass.miss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }

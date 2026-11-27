@@ -1845,10 +1845,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`VICTORY_TEXTURE_SPILL=0`: local only) so 8 GB cards do not leave
         // faces and clothes black when local budget fills.
         Some([budget, used, shared_budget, shared_used]) => {
-            // Once real VRAM crosses 88% of budget, do not subtract fragmented
-            // pool slack (`texture_room`) from `used`, so eviction kicks in
-            // before textures spill across PCIe into system RAM.
-            let effective = if used >= budget / 100 * 88 {
+            let effective = if crate::host::vram_strict_evict() && used >= budget / 100 * 88 {
                 used + crate::shadow::card_room_kept() + targets_room_kept()
             } else {
                 used.saturating_sub(crate::pool::texture_room())
@@ -2261,7 +2258,7 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most) = match memory {
         _ if crate::residency::on() && crate::residency::pressured() => (5_000, u64::MAX),
         Some([budget, used, ..]) if keep => {
-            let effective = if used >= budget / 100 * 88 {
+            let effective = if crate::host::vram_strict_evict() && used >= budget / 100 * 88 {
                 used + crate::shadow::card_room_kept() + targets_room_kept()
             } else {
                 used.saturating_sub(crate::pool::texture_room())

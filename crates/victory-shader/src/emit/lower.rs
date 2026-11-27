@@ -12615,6 +12615,9 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            for v in &mut vals {
+                *v = self.scrub_nan(*v);
+            }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -13860,6 +13863,23 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Replaces NaN and +/-infinity with `0.0` when `VICTORY_NAN_SCRUB=1`,
+    /// tested in integer arithmetic (`(bits & 0x7FFF_FFFF) >= 0x7F80_0000`)
+    /// so host drivers cannot fold the check away under fast-math.
+    fn scrub_nan(&mut self, f: V) -> V {
+        if !super::nan_scrub() {
+            return f;
+        }
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, bad, zero, f)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -14072,13 +14092,18 @@ impl<'a> Lower<'a> {
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
+                9 if half.is_some() => {
+                    let f = self.as_float(x);
+                    let colour = self.s.pixel && matches!(e.target, Target::Color(_));
+                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", f)
+                    let colour = self.s.pixel && matches!(e.target, Target::Color(_));
+                    (".f32", if colour { self.scrub_nan(f) } else { f })
                 }
                 _ => (".i32", x),
             };
