@@ -1,0 +1,731 @@
+#!/usr/bin/env bash
+# Unified Linux launcher for VIctory-Tux (Proton/Wine + vkd3d-proton + gamescope + gamemode).
+# Supports automatic GPU detection (NVIDIA 8GB/12GB/16GB+ and AMD RADV),
+# automatic SMT topology detection, headless gamescope fallback, and A/B profiles.
+#
+# Usage:
+#   ./linux/play.sh [balanced|perf936|sharp|1080p|1440p-fsr|fast|turbo|safe] [options]
+#
+# Profiles:
+#   balanced (default)      -- Series S, 1664x936, scale 0.67 (~1115x627), best FPS/clarity balance
+#   perf936                 -- Series S, 1664x936, scale 0.58 + gamescope FSR -> native output
+#   sharp                   -- Series S, 1664x936, scale 0.75 + gamescope FSR -> native output
+#   1080p                   -- Series S, 1920x1080, scale 0.67
+#   1440p-fsr               -- Series S, 1920x1080, scale 0.67 + gamescope FSR -> native output
+#   fast                    -- Series S, 1280x720, scale 0.67
+#   turbo                   -- Series S, 1280x720, scale 0.55 (minimum pixel load)
+#   safe                    -- Conservative fallback (RELAY=1, CARD_STEPS=0, INPLACE=0, SHADER_OPT=63)
+#
+# Options:
+#   --gpu=MODE              auto (default), nvidia-8gb, nvidia-12gb, nvidia-16gb, amd
+#   --game-dir=PATH         Path to directory containing game_scarlett_master.exe
+#   --runtime=PATH          Runtime directory for pfx/cache/data/logs (default: ./runtime or $VICTORY_RUNTIME_DIR)
+#   --proton=PATH           Proton/Wine directory (must contain files/bin/wine or bin/wine)
+#   --vkd3d=PATH            vkd3d-proton x64 directory (overrides Proton bundled vkd3d)
+#   --console=MODE          series-s (default) or series-x
+#   --gamescope             Enable hardware gamescope upscaling (FSR/NIS/SGSR)
+#   --no-gamescope          Disable gamescope even for sharp/perf936/1440p-fsr
+#   --gs-filter=NAME        fsr (default), nis, sgsr, linear, integer, nearest
+#   --gs-sharpness=N        0 (sharpest) .. 20 (softest), default 5
+#   --gs-out=WxH            Output resolution for gamescope (default: auto-detected or 2560x1440)
+#   --gs-rate=HZ            Refresh rate for gamescope (default: auto-detected or 60)
+#   --gs-backend=MODE       auto (default), wayland, headless, sdl
+#   --gs-windowed           Run gamescope borderless (-b) instead of fullscreen (-f)
+#   --gamemode              Wrap launch inside gamemoderun after gamescope -- (default: on)
+#   --no-gamemode           Disable gamemoderun
+#   --mangohud              Enable MangoHud overlay (--mangoapp with gamescope)
+#   --lit / --no-lit        Enable/disable constant ambient fill (default: on, VICTORY_AMBIENT=0.75)
+#   --rt                    Enable title ray tracing (sets VICTORY_RT_MISS=0; experimental on NVIDIA)
+#   --fps60                 Raise frame interval cap to 60 FPS (VICTORY_FRAME_INTERVAL_MS=16.667)
+#   --dry-run               Print resolved paths and environment without launching
+#   -h, --help              Show this help and exit
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+WORKSPACE_ROOT="$(cd -- "$REPO_ROOT/.." && pwd -P)"
+
+BASE="${VICTORY_BASE_DIR:-$REPO_ROOT}"
+RT="${VICTORY_RUNTIME_DIR:-}"
+if [ -z "$RT" ]; then
+  if [ -d "$BASE/runtime" ]; then
+    RT="$BASE/runtime"
+  elif [ -d "$BASE/mutant-runtime" ]; then
+    RT="$BASE/mutant-runtime"
+  elif [ -d "$WORKSPACE_ROOT/mutant-runtime" ]; then
+    RT="$WORKSPACE_ROOT/mutant-runtime"
+  else
+    RT="$BASE/runtime"
+  fi
+fi
+
+VKD3D_MASTER="${VICTORY_VKD3D_DIR:-}"
+if [ -z "$VKD3D_MASTER" ]; then
+  for d_cand in "$BASE/vkd3d-proton-master" "$WORKSPACE_ROOT/vkd3d-proton-master"; do
+    if [ -d "$d_cand" ]; then
+      VKD3D_MASTER="$d_cand"
+      break
+    fi
+  done
+fi
+
+PROTON_INPUT="${VICTORY_PROTON_DIR:-auto}"
+PRESET="balanced"
+GPU_PROFILE="${VICTORY_GPU_PROFILE_MODE:-auto}"
+CONSOLE_MODE="${VICTORY_CONSOLE:-series-s}"
+GAME_DIR="${VICTORY_GAME_DIR:-}"
+LIT=1
+RT_ON=0
+FPS60=0
+DRY_RUN=0
+USE_GAMESCOPE=""
+GS_FILTER="${VICTORY_GS_FILTER:-fsr}"
+GS_SHARPNESS="${VICTORY_GS_SHARPNESS:-5}"
+GS_OUT="${VICTORY_GS_OUT:-auto}"
+GS_RATE="${VICTORY_GS_RATE:-auto}"
+GS_BACKEND="${VICTORY_GS_BACKEND:-auto}"
+GS_WINDOWED=0
+USE_GAMEMODE=1
+USE_MANGOHUD=0
+EXTRA_ARGS=()
+
+for arg in "$@"; do
+  case "$arg" in
+    fast|perf936|balanced|sharp|1080p|1440p-fsr|turbo|safe) PRESET="$arg" ;;
+    --gpu=*) GPU_PROFILE="${arg#*=}" ;;
+    --game-dir=*) GAME_DIR="${arg#*=}" ;;
+    --runtime=*) RT="${arg#*=}" ;;
+    --proton=*) PROTON_INPUT="${arg#*=}" ;;
+    --vkd3d=*) VKD3D_MASTER="${arg#*=}" ;;
+    --console=*) CONSOLE_MODE="${arg#*=}" ;;
+    --gamescope) USE_GAMESCOPE=1 ;;
+    --no-gamescope) USE_GAMESCOPE=0 ;;
+    --gs-filter=*) GS_FILTER="${arg#*=}" ;;
+    --gs-sharpness=*) GS_SHARPNESS="${arg#*=}" ;;
+    --gs-out=*) GS_OUT="${arg#*=}" ;;
+    --gs-rate=*) GS_RATE="${arg#*=}" ;;
+    --gs-backend=*) GS_BACKEND="${arg#*=}" ;;
+    --gs-windowed) GS_WINDOWED=1 ;;
+    --gamemode) USE_GAMEMODE=1 ;;
+    --no-gamemode) USE_GAMEMODE=0 ;;
+    --mangohud) USE_MANGOHUD=1 ;;
+    --lit) LIT=1 ;;
+    --no-lit) LIT=0 ;;
+    --rt) RT_ON=1 ;;
+    --fps60) FPS60=1 ;;
+    --dry-run) DRY_RUN=1 ;;
+    -h|--help)
+      sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) EXTRA_ARGS+=("$arg") ;;
+  esac
+done
+
+# Resolve victory.exe (check runtime/bin, cargo target release/diag/gnu)
+EXE="${VICTORY_EXE:-}"
+if [ -z "$EXE" ]; then
+  for exe_cand in \
+    "$RT/bin/victory.exe" \
+    "$REPO_ROOT/target/x86_64-pc-windows-msvc/release/victory.exe" \
+    "$REPO_ROOT/target/x86_64-pc-windows-gnu/release/victory.exe" \
+    "$REPO_ROOT/target/x86_64-pc-windows-gnu/diag/victory.exe" \
+    "$REPO_ROOT/target/release/victory.exe"; do
+    if [ -f "$exe_cand" ]; then
+      EXE="$exe_cand"
+      break
+    fi
+  done
+fi
+[ -n "$EXE" ] || EXE="$RT/bin/victory.exe"
+
+# Resolve game directory containing game_scarlett_master.exe
+if [ -z "$GAME_DIR" ]; then
+  for g_cand in \
+    "$BASE/game" \
+    "$REPO_ROOT/game" \
+    "$WORKSPACE_ROOT/game" \
+    "$WORKSPACE_ROOT/game_link"; do
+    if [ -f "$g_cand/game_scarlett_master.exe" ]; then
+      GAME_DIR="$(readlink -f "$g_cand")"
+      break
+    fi
+  done
+fi
+[ -n "$GAME_DIR" ] || GAME_DIR="$BASE/game"
+GAME_EXE="$GAME_DIR/game_scarlett_master.exe"
+
+# Resolve Proton / Wine root
+resolve_proton_root() {
+  local spec="$1"
+  if [ "$spec" = "auto" ] || [ "$spec" = "v3" ] || [ "$spec" = "nightly" ]; then
+    for cand in \
+      "$BASE/proton-cachyos-nightly" \
+      "$WORKSPACE_ROOT/proton-cachyos-nightly" \
+      "$HOME"/.local/share/Steam/compatibilitytools.d/proton-cachyos* \
+      "$HOME"/.local/share/Steam/compatibilitytools.d/GE-Proton*; do
+      if [ -x "$cand/files/bin/wine" ] || [ -x "$cand/bin/wine" ]; then
+        echo "$cand"
+        return 0
+      fi
+    done
+    return 1
+  elif [ "$spec" = "v4-llvm" ] || [ "$spec" = "v4" ]; then
+    for cand in "$BASE/proton-cachyos-v4-llvm" "$WORKSPACE_ROOT/proton-cachyos-v4-llvm"; do
+      if [ -x "$cand/files/bin/wine" ] || [ -x "$cand/bin/wine" ]; then
+        echo "$cand"
+        return 0
+      fi
+    done
+    return 1
+  else
+    echo "$spec"
+  fi
+}
+
+PROTON_ROOT="$(resolve_proton_root "$PROTON_INPUT" || true)"
+if [ -n "$PROTON_ROOT" ] && [ -x "$PROTON_ROOT/files/bin/wine" ]; then
+  PROTON="$PROTON_ROOT/files"
+else
+  PROTON="$PROTON_ROOT"
+fi
+
+if [ -z "$USE_GAMESCOPE" ]; then
+  if [ "$PRESET" = "perf936" ] || [ "$PRESET" = "sharp" ] || [ "$PRESET" = "1440p-fsr" ]; then
+    USE_GAMESCOPE=1
+  else
+    USE_GAMESCOPE=0
+  fi
+fi
+
+[ -n "$PROTON" ] && [ -x "$PROTON/bin/wine" ] || {
+  echo "Error: Proton/Wine binary not found. Pass --proton=/path/to/proton or set VICTORY_PROTON_DIR." >&2
+  exit 1
+}
+[ -x "$PROTON/bin/wineserver" ] || { echo "Error: wineserver not found in $PROTON/bin" >&2; exit 1; }
+[ -f "$EXE" ] || { echo "Error: victory.exe not found at $EXE (run ./linux/build.sh release first)" >&2; exit 1; }
+[ -f "$GAME_EXE" ] || {
+  echo "Error: title executable not found at $GAME_EXE. Pass --game-dir=/path/to/dump or set VICTORY_GAME_DIR." >&2
+  exit 1
+}
+
+D3DC_SRC=""
+for dc_cand in \
+  "$RT/bin/d3dcompiler_47.dll" \
+  "$BASE/bin/d3dcompiler_47.dll" \
+  "${WINEPREFIX:-$RT/pfx}/drive_c/windows/system32/d3dcompiler_47.dll" \
+  "$WORKSPACE_ROOT/mutant-runtime/bin/d3dcompiler_47.dll"; do
+  if [ -f "$dc_cand" ]; then
+    D3DC_SRC="$dc_cand"
+    break
+  fi
+done
+[ -n "$D3DC_SRC" ] || {
+  echo "Error: native d3dcompiler_47.dll not found in $RT/bin or prefix system32 (install via winetricks d3dcompiler_47 or copy native DLL)." >&2
+  exit 1
+}
+
+if [ "$USE_GAMESCOPE" = 1 ] && ! command -v gamescope >/dev/null 2>&1; then
+  echo "Warning: gamescope not found; running without gamescope." >&2
+  USE_GAMESCOPE=0
+fi
+if [ "$USE_GAMEMODE" = 1 ] && ! command -v gamemoderun >/dev/null 2>&1; then
+  USE_GAMEMODE=0
+fi
+if [ "$USE_MANGOHUD" = 1 ] && ! command -v mangohud >/dev/null 2>&1; then
+  echo "Warning: mangohud not found; overlay disabled." >&2
+  USE_MANGOHUD=0
+fi
+
+# Detect GPU vendor & VRAM automatically
+GPU_DESC="unknown"
+DETECTED_VRAM_MB=8192
+if [ "$GPU_PROFILE" = "auto" ]; then
+  if command -v nvidia-smi >/dev/null 2>&1 && nv_info="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1)" && [ -n "$nv_info" ]; then
+    GPU_DESC="${nv_info%%,*}"
+    DETECTED_VRAM_MB="$(printf '%s' "${nv_info##*,}" | tr -dc '0-9')"
+    [ -n "$DETECTED_VRAM_MB" ] || DETECTED_VRAM_MB=8192
+    if [ "$DETECTED_VRAM_MB" -le 9000 ]; then
+      GPU_PROFILE="nvidia-8gb"
+    elif [ "$DETECTED_VRAM_MB" -le 13000 ]; then
+      GPU_PROFILE="nvidia-12gb"
+    else
+      GPU_PROFILE="nvidia-16gb"
+    fi
+  else
+    amd_vram_bytes=0
+    for vfile in /sys/class/drm/card*/device/vendor; do
+      [ -f "$vfile" ] || continue
+      if grep -qi "0x1002" "$vfile"; then
+        vram_f="$(dirname "$vfile")/mem_info_vram_total"
+        [ -f "$vram_f" ] && amd_vram_bytes="$(cat "$vram_f" 2>/dev/null || echo 0)"
+        DETECTED_VRAM_MB="$((amd_vram_bytes / 1024 / 1024))"
+        GPU_DESC="AMD RADV (${DETECTED_VRAM_MB} MiB)"
+        GPU_PROFILE="amd"
+        break
+      fi
+    done
+    [ "$GPU_PROFILE" = "auto" ] && GPU_PROFILE="nvidia-8gb"
+  fi
+fi
+
+# Detect physical CPU core count & SMT sibling topology
+PHYS_CORES="$(lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l || true)"
+if [ -z "$PHYS_CORES" ] || [ "$PHYS_CORES" -lt 1 ]; then
+  PHYS_CORES="$(nproc)"
+fi
+
+if [ -z "${WINE_CPU_TOPOLOGY+x}" ]; then
+  topo=$(for c in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do
+    [ -f "$c" ] && cat "$c"
+  done | sort -t, -k1n -u | tr '\n' ',' | sed 's/,$//')
+  case "$topo" in
+    *-*|"") ;;
+    *) export WINE_CPU_TOPOLOGY="$(nproc):$topo" ;;
+  esac
+fi
+
+mkdir -p "$RT"/{pfx,cache/vkd3d,cache/nvidia,cache/texstore,data,logs,saves-backup}
+
+export PATH="$PROTON/bin:$PATH"
+export WINESERVER="$PROTON/bin/wineserver"
+export WINELOADER="$PROTON/bin/wine"
+export WINEDLLPATH="$PROTON/lib/wine"
+export WINEPREFIX="$RT/pfx"
+export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"
+export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core,d3dcompiler_47=n"
+export PROTON_USE_NTSYNC="${PROTON_USE_NTSYNC:-1}"
+export WINEFSYNC="${WINEFSYNC:-1}"
+
+# GPU driver / vkd3d-proton environment
+case "$GPU_PROFILE" in
+  nvidia-*)
+    export DXVK_CONFIG="${DXVK_CONFIG:-dxgi.hideNvidiaGpu = False}"
+    export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains,VK_EXT_descriptor_heap}"
+    if [ "$PRESET" != "safe" ]; then
+      export VKD3D_CONFIG="${VKD3D_CONFIG-no_staggered_submit,force_static_cbv,memory_allocator_skip_clear,nodxr}"
+      export VKD3D_SWAPCHAIN_PRESENT_MODE="${VKD3D_SWAPCHAIN_PRESENT_MODE-IMMEDIATE}"
+    fi
+    export __GL_SHADER_DISK_CACHE=1
+    export __GL_SHADER_DISK_CACHE_SIZE=4294967296
+    export __GL_SHADER_DISK_CACHE_PATH="$RT/cache/nvidia"
+    ;;
+  amd)
+    if [ "$PRESET" != "safe" ]; then
+      export VKD3D_CONFIG="${VKD3D_CONFIG-no_staggered_submit,memory_allocator_skip_clear}"
+      export VKD3D_SWAPCHAIN_PRESENT_MODE="${VKD3D_SWAPCHAIN_PRESENT_MODE-IMMEDIATE}"
+    fi
+    ;;
+esac
+
+wpath() {
+  local p="$1"
+  printf 'Z:%s\n' "${p//\//\\}"
+}
+
+if [ "$DRY_RUN" = 0 ]; then
+  if [ ! -f "$WINEPREFIX/system.reg" ]; then
+    echo "Initializing Wine prefix at $WINEPREFIX..."
+    "$PROTON/bin/wine" wineboot -u >/dev/null 2>&1
+    "$PROTON/bin/wineserver" -w
+  fi
+  S32="$WINEPREFIX/drive_c/windows/system32"
+  VKD3D_SRC_DIR="$PROTON/lib/wine/vkd3d-proton/x86_64-windows"
+  if [ -n "$VKD3D_MASTER" ]; then
+    if [ -f "$VKD3D_MASTER/x64/d3d12core.dll" ] && [ -f "$VKD3D_MASTER/x64/d3d12.dll" ]; then
+      VKD3D_SRC_DIR="$VKD3D_MASTER/x64"
+    elif [ -f "$VKD3D_MASTER/d3d12core.dll" ] && [ -f "$VKD3D_MASTER/d3d12.dll" ]; then
+      VKD3D_SRC_DIR="$VKD3D_MASTER"
+    fi
+  fi
+  for pair in \
+    "$VKD3D_SRC_DIR/d3d12.dll:d3d12.dll" \
+    "$VKD3D_SRC_DIR/d3d12core.dll:d3d12core.dll" \
+    "$PROTON/lib/wine/dxvk/x86_64-windows/dxgi.dll:dxgi.dll" \
+    "$D3DC_SRC:d3dcompiler_47.dll"; do
+    src="${pair%%:*}"
+    dst="$S32/${pair##*:}"
+    [ -f "$src" ] && { cmp -s "$src" "$dst" 2>/dev/null || cp -f "$src" "$dst"; }
+  done
+fi
+
+export VICTORY_CACHE_DIR="$(wpath "$RT/cache")"
+export VICTORY_DATA_DIR="$(wpath "$RT/data")"
+export VKD3D_SHADER_CACHE_PATH="$(wpath "$RT/cache/vkd3d")"
+
+d() { export "$1=${!1-$2}"; }
+
+# Core Linux + Wine correctness defaults
+d VICTORY_THIN 0
+d VICTORY_UPSCALER 6
+d VICTORY_FETCH_CHECK 1
+d VICTORY_LAND_ECHO 0
+d VICTORY_SHOW_AFTER 1
+d VICTORY_PORT_DESCRIPTORS 0
+d VICTORY_PIPELINE_BOOK 1
+d VICTORY_AMBIENT_SETTLE 250,3
+d VICTORY_AMBIENT_AIR 1.5
+d VICTORY_XMA_REFILL 1
+d VICTORY_WAIT_RESIDENT 0
+
+if [ "$RT_ON" = 1 ]; then
+  d VICTORY_RT_MISS 0
+else
+  d VICTORY_RT_MISS 1
+fi
+
+# Per-GPU memory and dynamic heap defaults
+case "$GPU_PROFILE" in
+  nvidia-8gb)
+    if [ "$PRESET" = "safe" ]; then
+      d VICTORY_CARD_BUFFERS_MIN_MB 1
+      d VICTORY_CARD_BUFFERS_MB 1024
+    else
+      if [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ]; then
+        d VICTORY_CARD_BUFFERS_MIN_KB 64
+      fi
+      d VICTORY_CARD_BUFFERS_MB 1024
+    fi
+    d VICTORY_MEMORY_CARD_MB 1024
+    d VICTORY_TEXTURE_ROOM_PERCENT 92
+    d VICTORY_TEXTURE_STAGE_MB 192
+    d VICTORY_DYNAMIC_SLOTS 524288
+    d VICTORY_SPLIT_LDS_OPT 1
+    ;;
+  nvidia-12gb)
+    [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 64
+    d VICTORY_CARD_BUFFERS_MB 1536
+    d VICTORY_MEMORY_CARD_MB 1536
+    d VICTORY_TEXTURE_ROOM_PERCENT 94
+    d VICTORY_TEXTURE_STAGE_MB 256
+    d VICTORY_DYNAMIC_SLOTS 524288
+    d VICTORY_SPLIT_LDS_OPT 1
+    ;;
+  nvidia-16gb)
+    [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 64
+    d VICTORY_CARD_BUFFERS_MB 2048
+    d VICTORY_MEMORY_CARD_MB 2048
+    d VICTORY_TEXTURE_ROOM_PERCENT 94
+    d VICTORY_TEXTURE_STAGE_MB 384
+    d VICTORY_DYNAMIC_SLOTS 524288
+    d VICTORY_SPLIT_LDS_OPT 1
+    ;;
+  amd)
+    [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 64
+    if [ "$DETECTED_VRAM_MB" -le 9000 ]; then
+      d VICTORY_CARD_BUFFERS_MB 1024
+      d VICTORY_MEMORY_CARD_MB 1024
+      d VICTORY_TEXTURE_ROOM_PERCENT 92
+      d VICTORY_TEXTURE_STAGE_MB 192
+    else
+      d VICTORY_CARD_BUFFERS_MB 2048
+      d VICTORY_MEMORY_CARD_MB 2048
+      d VICTORY_TEXTURE_ROOM_PERCENT 94
+      d VICTORY_TEXTURE_STAGE_MB 384
+    fi
+    d VICTORY_SPLIT_LDS_OPT 0
+    ;;
+esac
+
+# Texture streaming & queue drainage
+d VICTORY_TEXTURE_STORE "$(wpath "$RT/cache/texstore")"
+d VICTORY_EARLY_TEXTURES_MS 20
+d VICTORY_BAKE_TEXTURES_MS 1500
+d VICTORY_TEXTURE_STAGE_MS 350
+d VICTORY_TEXTURE_LOOK_MS 500
+d VICTORY_LOADING_DRAIN 0
+
+# Multithreading & verified GPU optimizations
+d VICTORY_TEXTURE_NO_WAIT 1
+d VICTORY_WIDE_BACK 1
+d VICTORY_CARD_REHASH_RUNS 1
+d VICTORY_JOIN_COPIES 1
+d VICTORY_JOIN_PARTS 8
+d VICTORY_INDIRECT_WINDOW 1
+d VICTORY_RELAY_COPY 1
+d VICTORY_INDIRECT_BATCH 2
+d VICTORY_MAP_THREADS 1
+d VICTORY_TITLE_PRIORITIES 0
+d VICTORY_CARD_AWAKE 0
+d VICTORY_UPLOAD_AHEAD 1
+d VICTORY_D3D12_DRED faults
+
+case "$PRESET" in
+  fast)
+    d VICTORY_OUTPUT 1280x720
+    d VICTORY_RENDER_SCALE 0.67
+    d VICTORY_RELAY 2
+    d VICTORY_CARD_STEPS 2
+    d VICTORY_PORT_GUARD 1
+    d VICTORY_PORT_JOURNAL 1
+    d VICTORY_PORT_CONSTANTS 1
+    d VICTORY_PORT_CBV 1
+    d VICTORY_TABLE_CONSTANTS 0
+    d VICTORY_COPIES_IN_PLACE 0
+    d VICTORY_INPLACE 1
+    d VICTORY_ASYNC_SUBMIT 1
+    d VICTORY_SUBMIT_FRAMES 2
+    d VICTORY_MESH_LAUNCH 0
+    d VICTORY_MESH_DYN_COUNTS 1
+    d VICTORY_SHADER_OPT 447
+    ;;
+  perf936)
+    d VICTORY_OUTPUT 1664x936
+    d VICTORY_RENDER_SCALE 0.58
+    d VICTORY_RELAY 2
+    d VICTORY_CARD_STEPS 2
+    d VICTORY_PORT_GUARD 1
+    d VICTORY_PORT_JOURNAL 1
+    d VICTORY_PORT_CONSTANTS 1
+    d VICTORY_PORT_CBV 1
+    d VICTORY_TABLE_CONSTANTS 0
+    d VICTORY_COPIES_IN_PLACE 0
+    d VICTORY_INPLACE 1
+    d VICTORY_ASYNC_SUBMIT 1
+    d VICTORY_SUBMIT_FRAMES 2
+    d VICTORY_MESH_LAUNCH 0
+    d VICTORY_MESH_DYN_COUNTS 1
+    d VICTORY_SHADER_OPT 447
+    ;;
+  balanced)
+    d VICTORY_OUTPUT 1664x936
+    d VICTORY_RENDER_SCALE 0.67
+    d VICTORY_RELAY 2
+    d VICTORY_CARD_STEPS 2
+    d VICTORY_PORT_GUARD 1
+    d VICTORY_PORT_JOURNAL 1
+    d VICTORY_PORT_CONSTANTS 1
+    d VICTORY_PORT_CBV 1
+    d VICTORY_TABLE_CONSTANTS 0
+    d VICTORY_COPIES_IN_PLACE 0
+    d VICTORY_INPLACE 1
+    d VICTORY_ASYNC_SUBMIT 1
+    d VICTORY_SUBMIT_FRAMES 2
+    d VICTORY_MESH_LAUNCH 0
+    d VICTORY_MESH_DYN_COUNTS 1
+    d VICTORY_SHADER_OPT 447
+    ;;
+  sharp)
+    d VICTORY_OUTPUT 1664x936
+    d VICTORY_RENDER_SCALE 0.75
+    d VICTORY_RELAY 2
+    d VICTORY_CARD_STEPS 2
+    d VICTORY_PORT_GUARD 1
+    d VICTORY_PORT_JOURNAL 1
+    d VICTORY_PORT_CONSTANTS 1
+    d VICTORY_PORT_CBV 1
+    d VICTORY_TABLE_CONSTANTS 0
+    d VICTORY_COPIES_IN_PLACE 0
+    d VICTORY_INPLACE 1
+    d VICTORY_ASYNC_SUBMIT 1
+    d VICTORY_SUBMIT_FRAMES 2
+    d VICTORY_MESH_LAUNCH 0
+    d VICTORY_MESH_DYN_COUNTS 1
+    d VICTORY_SHADER_OPT 447
+    ;;
+  1080p|1440p-fsr)
+    d VICTORY_OUTPUT 1920x1080
+    d VICTORY_RENDER_SCALE 0.67
+    d VICTORY_RELAY 2
+    d VICTORY_CARD_STEPS 2
+    d VICTORY_PORT_GUARD 1
+    d VICTORY_PORT_JOURNAL 1
+    d VICTORY_PORT_CONSTANTS 1
+    d VICTORY_PORT_CBV 1
+    d VICTORY_TABLE_CONSTANTS 0
+    d VICTORY_COPIES_IN_PLACE 0
+    d VICTORY_INPLACE 1
+    d VICTORY_ASYNC_SUBMIT 1
+    d VICTORY_SUBMIT_FRAMES 2
+    d VICTORY_MESH_LAUNCH 0
+    d VICTORY_MESH_DYN_COUNTS 1
+    d VICTORY_SHADER_OPT 447
+    ;;
+  turbo)
+    d VICTORY_OUTPUT 1280x720
+    d VICTORY_RENDER_SCALE 0.55
+    d VICTORY_RELAY 2
+    d VICTORY_CARD_STEPS 2
+    d VICTORY_PORT_GUARD 1
+    d VICTORY_PORT_JOURNAL 1
+    d VICTORY_PORT_CONSTANTS 1
+    d VICTORY_PORT_CBV 1
+    d VICTORY_TABLE_CONSTANTS 0
+    d VICTORY_COPIES_IN_PLACE 0
+    d VICTORY_INPLACE 1
+    d VICTORY_ASYNC_SUBMIT 1
+    d VICTORY_SUBMIT_FRAMES 2
+    d VICTORY_MESH_LAUNCH 0
+    d VICTORY_MESH_DYN_COUNTS 1
+    d VICTORY_SHADER_OPT 447
+    ;;
+  safe)
+    d VICTORY_OUTPUT 1664x936
+    d VICTORY_RENDER_SCALE 0.67
+    d VICTORY_RELAY 1
+    d VICTORY_CARD_STEPS 0
+    d VICTORY_PORT_GUARD 0
+    d VICTORY_PORT_JOURNAL 0
+    d VICTORY_PORT_CONSTANTS 0
+    d VICTORY_PORT_CBV 0
+    d VICTORY_TABLE_CONSTANTS 0
+    d VICTORY_COPIES_IN_PLACE 1
+    d VICTORY_INPLACE 0
+    d VICTORY_ASYNC_SUBMIT 0
+    d VICTORY_SUBMIT_FRAMES 1
+    d VICTORY_MESH_LAUNCH 0
+    d VICTORY_MESH_DYN_COUNTS 0
+    d VICTORY_SPLIT_LDS_OPT 0
+    d VICTORY_SHADER_OPT 63
+    ;;
+esac
+
+# Thread budget scaled by physical cores to prevent Wine/Linux oversubscription
+if [ "${VICTORY_ASYNC_SUBMIT:-0}" = "1" ] || [ "${VICTORY_THIN:-0}" = "1" ]; then
+  if [ "$PHYS_CORES" -le 6 ]; then
+    d VICTORY_PIPELINE_WORKERS 2
+    d VICTORY_LAND_THREADS 3
+  elif [ "$PHYS_CORES" -le 10 ]; then
+    d VICTORY_PIPELINE_WORKERS 3
+    d VICTORY_LAND_THREADS 4
+  else
+    d VICTORY_PIPELINE_WORKERS 4
+    d VICTORY_LAND_THREADS 6
+  fi
+else
+  if [ "$PHYS_CORES" -le 6 ]; then
+    d VICTORY_PIPELINE_WORKERS 4
+    d VICTORY_LAND_THREADS 6
+  else
+    d VICTORY_PIPELINE_WORKERS 6
+    d VICTORY_LAND_THREADS 8
+  fi
+fi
+
+[ "$LIT" = 1 ] && export VICTORY_AMBIENT="${VICTORY_AMBIENT:-0.75}"
+[ "$FPS60" = 1 ] && export VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}"
+
+# Auto-detect display resolution & refresh rate if gamescope output is "auto"
+detect_display_mode() {
+  local mode=""
+  if command -v kscreen-doctor >/dev/null 2>&1; then
+    mode="$(kscreen-doctor -o 2>/dev/null | grep -oE '[0-9]{3,4}x[0-9]{3,4}@[0-9]+(\.[0-9]+)?\*' | head -n1 | tr -d '*' || true)"
+  fi
+  if [ -z "$mode" ] && command -v xrandr >/dev/null 2>&1; then
+    mode="$(xrandr --current 2>/dev/null | awk '/\*/{print $1 "@" $2; exit}' | sed 's/[*+]//g' || true)"
+  fi
+  if [ -n "$mode" ]; then
+    local res="${mode%@*}"
+    local hz="${mode#*@}"
+    hz="${hz%%.*}"
+    echo "${res:-1920x1080} ${hz:-60}"
+  else
+    echo "1920x1080 60"
+  fi
+}
+
+if [ "$GS_OUT" = "auto" ] || [ "$GS_RATE" = "auto" ]; then
+  read -r DET_RES DET_HZ < <(detect_display_mode)
+  [ "$GS_OUT" = "auto" ] && GS_OUT="$DET_RES"
+  [ "$GS_RATE" = "auto" ] && GS_RATE="$DET_HZ"
+fi
+
+# Note: gamescope carries cap_sys_nice=ep on many distros, so kernel strips LD_PRELOAD before '--'.
+# Always place gamemoderun AFTER '--'!
+WINE_CMD=("$PROTON/bin/wine" "$EXE" run "$(wpath "$GAME_EXE")" --console "$CONSOLE_MODE" --execute "${EXTRA_ARGS[@]}")
+INNER_CMD=()
+[ "$USE_GAMEMODE" = 1 ] && INNER_CMD+=(gamemoderun)
+if [ "$USE_MANGOHUD" = 1 ] && [ "$USE_GAMESCOPE" = 0 ]; then
+  INNER_CMD+=(mangohud)
+fi
+INNER_CMD+=("${WINE_CMD[@]}")
+
+FINAL_CMD=()
+RESOLVED_GS_BACKEND="$GS_BACKEND"
+if [ "$USE_GAMESCOPE" = 1 ]; then
+  if [ "$GS_BACKEND" = "auto" ]; then
+    if command -v kscreen-doctor >/dev/null 2>&1 \
+      && kscreen-doctor -o 2>/dev/null | grep -q "connected" \
+      && kscreen-doctor -o 2>/dev/null | grep -q "enabled"; then
+      RESOLVED_GS_BACKEND="wayland"
+    elif [ -n "${DISPLAY:-}" ] && command -v xrandr >/dev/null 2>&1 \
+      && xrandr --current 2>/dev/null | grep -q " connected "; then
+      RESOLVED_GS_BACKEND="wayland"
+    else
+      RESOLVED_GS_BACKEND="headless"
+    fi
+  fi
+  IN_W="${VICTORY_OUTPUT%x*}"
+  IN_H="${VICTORY_OUTPUT#*x}"
+  OUT_W="${GS_OUT%x*}"
+  OUT_H="${GS_OUT#*x}"
+  GS_ARGS=(
+    gamescope
+    --backend "$RESOLVED_GS_BACKEND"
+    --rt
+    -W "$OUT_W" -H "$OUT_H"
+    -w "$IN_W" -h "$IN_H"
+    -r "$GS_RATE"
+    --force-windows-fullscreen
+  )
+  case "$GS_FILTER" in
+    fsr|nis|sgsr)
+      GS_ARGS+=(-F "$GS_FILTER" --sharpness "$GS_SHARPNESS")
+      ;;
+    integer)
+      GS_ARGS+=(-S integer)
+      ;;
+    linear|nearest|pixel)
+      GS_ARGS+=(-F "$GS_FILTER")
+      ;;
+    *)
+      GS_ARGS+=(-F fsr --sharpness "$GS_SHARPNESS")
+      ;;
+  esac
+  if [ "$RESOLVED_GS_BACKEND" != "headless" ]; then
+    if [ "$GS_WINDOWED" = 1 ]; then
+      GS_ARGS+=(-b)
+    else
+      GS_ARGS+=(-f)
+    fi
+  fi
+  [ "$USE_MANGOHUD" = 1 ] && GS_ARGS+=(--mangoapp)
+  FINAL_CMD=("${GS_ARGS[@]}" -- "${INNER_CMD[@]}")
+else
+  FINAL_CMD=("${INNER_CMD[@]}")
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "=== DRY RUN ==="
+  echo "Profile:           $PRESET (console=$CONSOLE_MODE, lit=$LIT, rt=$RT_ON, fps60=$FPS60, gamescope=$USE_GAMESCOPE, gamemode=$USE_GAMEMODE, mangohud=$USE_MANGOHUD)"
+  echo "GPU:               $GPU_DESC -> profile=$GPU_PROFILE (VRAM=${DETECTED_VRAM_MB} MiB)"
+  echo "CPU:               ${PHYS_CORES} physical cores | topology=${WINE_CPU_TOPOLOGY:-auto} | LAND_THREADS=$VICTORY_LAND_THREADS | PIPE_WORKERS=$VICTORY_PIPELINE_WORKERS | ASYNC_SUB=${VICTORY_ASYNC_SUBMIT:-0} | SUB_FRAMES=${VICTORY_SUBMIT_FRAMES:-1}"
+  echo "Proton/Wine:       $PROTON"
+  echo "Binary:            $EXE ($(stat -c %s "$EXE") bytes)"
+  echo "Title dir:         $GAME_DIR"
+  echo "VKD3D/DXVK:        DISABLE=${VKD3D_DISABLE_EXTENSIONS:-<none>} | VKD3D_CONFIG=${VKD3D_CONFIG:-<default>} | PRESENT=${VKD3D_SWAPCHAIN_PRESENT_MODE:-<default>}"
+  echo "Output / Scale:    $VICTORY_OUTPUT / scale=$VICTORY_RENDER_SCALE (upscaler=$VICTORY_UPSCALER)"
+  if [ "$USE_GAMESCOPE" = 1 ]; then
+    echo "Gamescope:         ${VICTORY_OUTPUT} -> ${GS_OUT}@${GS_RATE}Hz | backend=${RESOLVED_GS_BACKEND} (ask=${GS_BACKEND}) | filter=${GS_FILTER} sharpness=${GS_SHARPNESS}"
+  fi
+  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}%"
+  echo "Renderer / Opts:   RELAY=$VICTORY_RELAY | CARD_STEPS=$VICTORY_CARD_STEPS | GUARD=$VICTORY_PORT_GUARD | JOURNAL=$VICTORY_PORT_JOURNAL | CONST=$VICTORY_PORT_CONSTANTS | CBV=${VICTORY_PORT_CBV:-0} | IN_PLACE=${VICTORY_COPIES_IN_PLACE:-1} | INPLACE=${VICTORY_INPLACE:-0} | MESH_DYN=${VICTORY_MESH_DYN_COUNTS:-0} | SPLIT_LDS=${VICTORY_SPLIT_LDS_OPT:-0} | SHADER_OPT=${VICTORY_SHADER_OPT:-63} | AWAKE=${VICTORY_CARD_AWAKE:-0} | WAIT_RES=$VICTORY_WAIT_RESIDENT"
+  echo "Caches / Data:     $RT/cache (texstore=$VICTORY_TEXTURE_STORE) | data=$RT/data"
+  echo "Command:           ${FINAL_CMD[*]}"
+  exit 0
+fi
+
+if [ -d "$RT/data" ] && [ -n "$(ls -A "$RT/data" 2>/dev/null)" ]; then
+  ts="$(date +%Y%m%d-%H%M%S)"
+  cp -a "$RT/data" "$RT/saves-backup/save-$ts"
+  ls -1dt "$RT/saves-backup"/save-* 2>/dev/null | tail -n +6 | xargs -r rm -rf
+fi
+
+LOG="$RT/logs/run-$(date +%Y%m%d-%H%M%S)-$PRESET.log"
+echo "Launching [profile=$PRESET | gpu=$GPU_PROFILE | output=$VICTORY_OUTPUT | scale=$VICTORY_RENDER_SCALE | gamescope=$USE_GAMESCOPE ($GS_FILTER)]"
+echo "Log: $LOG"
+
+cd "$(dirname "$EXE")"
+exec > >(tee "$LOG") 2>&1
+exec "${FINAL_CMD[@]}"

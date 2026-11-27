@@ -71,9 +71,12 @@
 *.7z
 *.rar
 
-# Editor / OS noise
+# Editor / OS / Python / local runtime noise
 .vs/
 .idea/
 *.swp
 Thumbs.db
 .DS_Store
+__pycache__/
+*.py[cod]
+/runtime/

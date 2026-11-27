@@ -43,6 +43,8 @@ This repository is a tree of other people's work with Linux fixes on top.
 | Comments name no game | bordersky | here |
 | Relay stage 2 with the fetch check under vkd3d-proton (torn fetches found by the fork's device tests run under Wine) | bordersky | here |
 | Linux build and run scripts (`linux/`), the BCPack tables fetched rather than stored, saves copied at each start | bordersky | here |
+| Dynamic `GS_ALLOC_REQ` mesh counts, 8 GB VRAM reclaim & `4 KiB` placement, Wine placeholder registry & `WAIT_RESIDENT=0`, async read-back pooling, renderer ports 1/6/7, `mimalloc`, AVX2 piece search, DXIL LICM/host_copy/TGSM passes, and `Xid 109`-free Wave32 scheduling | Integrated from **TaynanGT/Vice-Tay**, **edsuuu/VI-BR-PORT**, **LooperSalty/AnyXboxX**, **PastiiJay/klbf-lab**, **FiveNine/victory-proton**, **DoubleGhosty/cool_fox**, and **ZigZagBoi1/ScarlettPort**; NVIDIA/8 GB/Linux integration & `c3ebb79` fix by **wayago** | here ([commits up to `c3ebb79`](README.md)) |
+| Universal GPU/CPU auto-detecting launcher (`linux/play.sh`), `x86-64-v3` cross-build script (`linux/build.sh`), benchmark analyzer (`tools/bench_parse.py`, `tools/test_helper.py`), and 8 GB NVIDIA Linux tuning docs | wayago | here |
 
 ## Settings and findings from others' reports
 
@@ -55,9 +57,11 @@ This repository is a tree of other people's work with Linux fixes on top.
   [CachyOS/wine-cachyos#50](https://github.com/CachyOS/wine-cachyos/pull/50)
   (Wine bug 60868), first applied to VIctory in fxceless/victory-fork#184 and
   reported for this fork by Fran-co-F in
-  [avatarmanz#111](https://github.com/avatarmanz/VIctory-7900XTX/issues/111).
-- vkd3d-proton and dxil-spirv by Hans-Kristian Arntzen and contributors; the
-  stack fix this needs is in dxil-spirv `b540c8a`.
+  [avatarmanz#111](https://github.com/avatarmanz/VIctory-7900XTX/issues/111),
+  and packaged out of the box in **CachyOS/proton-cachyos**.
+- **vkd3d-proton** (`HansKristian-Work/vkd3d-proton`) and **dxil-spirv** by
+  Hans-Kristian Arntzen and contributors; the stack fix this needs is in
+  `dxil-spirv` `b540c8a` / `vkd3d-proton` `71cae091`.
 
 ## The previous base (until 2026-11-26)
 
