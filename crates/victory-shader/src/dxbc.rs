@@ -61,6 +61,8 @@ pub struct Container<'a> {
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
+    /// The bytes it was parsed from, as the shader hashes of the log are made of them.
+    pub(crate) input: &'a [u8],
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -68,6 +70,7 @@ const MAX_PARTS: usize = 256;
 
 impl<'a> Container<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, ShaderError> {
+        let input = data;
         if data.len() < HEADER_SIZE || &data[0..4] != b"DXBC" {
             return Err(ShaderError::NotDxbc);
         }
@@ -105,6 +108,7 @@ impl<'a> Container<'a> {
             digest,
             version,
             parts,
+            input,
         })
     }
 

@@ -108,6 +108,9 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// 32- to 64-bit float: a plain double operation, unlike the integer conversions to
+    /// doubles (which need the double extensions flag).
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -226,6 +229,10 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Written without the fast-math flags whatever [`opt::FAST`] says: a program whose
+    /// float results must be the console's bit for bit (the ordered paired FP32
+    /// reductions), while the others keep the flags.
+    pub exact_floats: bool,
 }
 
 impl Module {
@@ -825,7 +832,7 @@ impl Module {
         }
         w.exit();
 
-        let fast = super::shader_opt() & opt::FAST != 0;
+        let fast = !self.exact_floats && super::shader_opt() & opt::FAST != 0;
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;

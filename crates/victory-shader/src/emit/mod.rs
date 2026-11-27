@@ -195,6 +195,38 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// Programs whose `s_barrier` always waits for the whole group even when `VICTORY_GROUP_SYNC=1`
+/// (`VICTORY_GROUP_SYNC_FULL`): notably the exposure histogram average
+/// (`ComputeAverageDepthWeightedLuminanceFromHistogramCS`, where thread 0 writes prefix sums to LDS
+/// in a loop before `s_barrier` and every thread reads them after).
+fn sync_full_matches(list: &str, container: &[u8]) -> bool {
+    list.split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && *n != "none")
+        .any(|name| container.windows(name.len()).any(|w| w == name.as_bytes()))
+}
+
+fn sync_full(container: &[u8]) -> bool {
+    static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("VICTORY_GROUP_SYNC_FULL").unwrap_or_else(|_| {
+            "CS_Shadow,RasterClassification,Skinning,BatchCull,CS_HairTile,CS_SSS,Blendshape,StickyLips,EyeCap,LuminanceFromHistogram".to_owned()
+        })
+    });
+    sync_full_matches(list, container)
+}
+
+fn with_sync_full<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            lower::SYNC_FULL.set(self.0);
+        }
+    }
+    let _restore = Restore(lower::SYNC_FULL.replace(on));
+    f()
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_SPLIT_LDS_OPT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
@@ -642,6 +674,64 @@ pub fn emit_with_retries(
     }
 }
 
+/// Default 64-lane compute shader hashes kept in exact paired Wave64 form on 32-lane hosts
+/// (`VICTORY_WAVE_PAIRED_ONLY`): the two 64-lane water programs whose FP32 reductions and
+/// tile min/max LDS accumulators require exact wave64 pairing without slowing unrelated shaders.
+const DEFAULT_WAVE_PAIRED_ONLY: &str = "5dc3b25986622949,6f225b641c5b0708";
+
+fn parse_wave_paired_only(spec: Option<&str>) -> Vec<String> {
+    let raw = spec.unwrap_or(DEFAULT_WAVE_PAIRED_ONLY);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+        return Vec::new();
+    }
+    trimmed
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+fn wave_paired_hashes() -> &'static [String] {
+    static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HASHES.get_or_init(|| {
+        let env = std::env::var("VICTORY_WAVE_PAIRED_ONLY")
+            .ok()
+            .or_else(|| std::env::var("VICTORY_WAVE_PAIRS_ONLY").ok());
+        parse_wave_paired_only(env.as_deref())
+    })
+}
+
+fn listed_wave_paired(input: &[u8]) -> bool {
+    let list = wave_paired_hashes();
+    if list.is_empty() || input.is_empty() {
+        return false;
+    }
+    let hex = blake3::hash(input).to_hex();
+    let prefix = &hex.as_str()[..16];
+    list.iter().any(|h| h == prefix)
+}
+
+thread_local! {
+    static WAVE_PAIRS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with exact paired Wave64 lowering enabled for this thread's translations.
+pub fn with_wave_pairs<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WAVE_PAIRS_HERE.set(self.0);
+        }
+    }
+    let _restore = Restore(WAVE_PAIRS_HERE.replace(on));
+    f()
+}
+
+fn wave_pairs_on() -> bool {
+    std::env::var_os("VICTORY_WAVE_PAIRS").is_some_and(|v| v == "1")
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -651,8 +741,43 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    with_sync_full(sync_full(c.input), || emit_inner(c, native, p, st, io, res))
+}
+
+fn emit_inner(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    let wave32_compute =
+        native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    let listed = WAVE_PAIRS_HERE.get() || listed_wave_paired(c.input);
+    if listed && wave32_compute {
+        match with_wave_pairs(true, || paired(c, native, p)) {
+            Ok((shader, Some(32))) => {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("WAVE64-PAIRED-ONLY translated with paired Wave64");
+                }
+                return Ok(shader);
+            }
+            Ok((_, wave)) => {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("WAVE64-PAIRED-ONLY unexpected wave {wave:?}; falling back");
+                }
+            }
+            Err(e) => {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("WAVE64-PAIRED-ONLY refused: {e}; falling back");
+                }
+            }
+        }
+        lower::take_needs();
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -664,10 +789,21 @@ pub fn emit(
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
+    let pairs_on = wave_pairs_on() && !listed;
+    if wave32_compute
+        && pairs_on
+        && !stuck
+        && (matches!(native.io, crate::native::StageIo::Cs(cs) if cs.lds_bytes() > 0)
+            || lower::crosses_halves(p, st)
+                && (original.is_err() || lower::wave_local(p, st).is_err()))
+        && let Ok((shader, Some(32))) = paired(c, native, p)
+    {
+        return Ok(shader);
+    }
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
-    if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
+    if stuck && wave32_compute {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
@@ -735,6 +871,13 @@ pub fn emit(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                if pairs_on {
+                    let again = paired(c, native, p);
+                    report("paired Wave64", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
@@ -913,6 +1056,90 @@ fn widen(
         return lower::with_loop_exits(|| widen_from(c, native, p, why));
     }
     widen_from(c, native, p, why)
+}
+
+/// Paired Wave64 lowering adapted from PiloteCode #854 and darkworldhm 840243e2.
+fn paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired lanes outside compute",
+        });
+    };
+    if crate::spill::is_spilled(native)
+        && std::env::var_os("VICTORY_WAVE_PAIRS_SPILLED").is_none_or(|v| v != "1")
+    {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 for spilled DispatchX programs is not validated",
+        });
+    }
+    let threads = cs.threads.iter().product::<u32>();
+    if threads == 0 || threads > 1024 || threads % 64 != 0 {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired lanes in a thread group that does not fill its console waves",
+        });
+    }
+    if p.blocks.first().is_some_and(|b| !b.preds.is_empty()) {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 requires a single-entry wave prologue",
+        });
+    }
+    let lds = cs.lds_bytes();
+    if lds + 4 * u32::from(threads > 64) > 32 * 1024 {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 exceeds the compute group shared-memory limit",
+        });
+    }
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let accesses_lds = insts().any(lower::accesses_lds);
+    if accesses_lds
+        && (lds == 0
+            || insts()
+                .filter(|i| lower::accesses_lds(i))
+                .any(|i| !lower::supports_paired_lds(i.name())))
+    {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "an LDS operation not supported by paired Wave64",
+        });
+    }
+    let waits = accesses_lds || insts().any(|i| i.name() == "s_barrier");
+    // Independently progressing waves cannot rendezvous after a divergent exit.
+    if (threads > 64 && p.blocks.len() > 1 && waits)
+        || (group_sync() == 0 && (threads > 64 || waits))
+    {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired Wave64 would require an unavailable group rendezvous",
+        });
+    }
+    // every per-lane branch the wave's; again while that leaves another branch per lane
+    let mut wide = std::collections::HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let lanes: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
+                    if !st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_))))
+            })
+            .collect();
+        if lanes.is_empty() {
+            break st;
+        }
+        wide.extend(lanes);
+    };
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::with_paired_lanes(|| emit_program(c, native, p, &st, &io, &res))
 }
 
 fn widen_from(
@@ -2816,6 +3043,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: l.half_views,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -3598,5 +3826,271 @@ mod barycentric_tests {
         assert!(!lower::early_depth(&ps(0x1050), &[el("SV_Depth", 17, 1)]));
         assert!(!lower::early_depth(&ps(0x1050), &[el("SV_StencilRef", 20, 1)]));
         assert!(!lower::early_depth(&crate::native::StageIo::None, &[]));
+    }
+
+    #[test]
+    fn raw_typed_loads_stays_off_when_raw_views_is_zero() {
+        let words = [
+            0xBE85_0380u32, // s_mov_b32 s5, 0
+            0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+            125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0x38 << 26 | 0x80 << 18 | 1 << 13,
+            0x80 << 24 | 2 << 16 | 1 << 8, // buffer_load_format_d16_x v1, v0, s[8:11], 0 idxen
+            0xBF8A_0000,                   // s_barrier
+            0x38 << 26 | 0x87 << 18 | 1 << 13,
+            0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_format_d16_xyzw v[1:4], v0, s[8:11], 0 idxen
+            S_ENDPGM,
+        ];
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![crate::UsedResource {
+                kind: crate::ResourceType::Uav,
+                root: crate::RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 2,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let lower_with_raw_views = |first: u32| {
+            super::shader::RAW_VIEWS_HERE.set(Some(first));
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::shader::RAW_VIEWS_HERE.set(None);
+            l
+        };
+        let without_raw = lower_with_raw_views(0);
+        let with_raw = lower_with_raw_views(64);
+        assert_ne!(without_raw.dxil, with_raw.dxil);
+        assert!(
+            without_raw.root_srvs.is_empty(),
+            "raw_views() == 0 must keep raw_typed_loads off (got root_srvs={:?})",
+            without_raw.root_srvs
+        );
+        assert!(
+            !with_raw.root_srvs.is_empty(),
+            "raw_views() != 0 must enable raw_typed_loads and bind stride SRV"
+        );
+    }
+
+    #[test]
+    fn sdwa_16bit_dst_unused_sext_extends_sign_and_rejects_reserved() {
+        let lower_sdwa = |dst_sel: u32, dst_unused: u32| {
+            // VOP2 0x32 (v_add_f16) with src0=249 (SDWA) goes through `valu16` -> `write_half`.
+            let code_words = [
+                0xBE85_0380u32,
+                0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+                125 << 25,
+                0x7E00_02F2,                                     // v_mov_b32 v0, 1.0
+                0x7E02_0280,                                     // v_mov_b32 v1, 0
+                (0x32u32 << 25) | (1 << 17) | (0 << 9) | 249,    // v_add_f16 v1, sdwa, v0
+                (dst_sel << 8) | (dst_unused << 11) | (4 << 16) | (4 << 24),
+                0x38 << 26 | 0x1C << 18,
+                0x80 << 24 | 2 << 16 | 1 << 8,                   // buffer_store_dword v1, off, s[8:11], 0
+                S_ENDPGM,
+            ];
+            let native = super::NativeProgram {
+                stage: super::HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                used: vec![crate::UsedResource {
+                    kind: crate::ResourceType::Uav,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: code_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+        };
+        let pad = lower_sdwa(4, 0).expect("WORD_0 + PAD");
+        let sext = lower_sdwa(4, 1).expect("WORD_0 + SEXT");
+        assert_ne!(pad.dxil, sext.dxil, "dst_unused=1 must emit sign-extension instead of zero-padding");
+        assert!(lower_sdwa(4, 3).is_err(), "reserved dst_unused=3 must be rejected");
+    }
+
+    #[test]
+    fn wave_paired_only_matches_default_water_hashes_only() {
+        let list = super::parse_wave_paired_only(None);
+        assert_eq!(list, ["5dc3b25986622949", "6f225b641c5b0708"]);
+        assert!(super::parse_wave_paired_only(Some("none")).is_empty());
+        assert!(super::parse_wave_paired_only(Some("")).is_empty());
+        let custom = super::parse_wave_paired_only(Some("0123456789ABCDEF"));
+        assert_eq!(custom, ["0123456789abcdef"]);
+        assert!(!super::WAVE_PAIRS_HERE.get());
+        super::with_wave_pairs(true, || {
+            assert!(super::WAVE_PAIRS_HERE.get());
+            super::with_wave_pairs(false, || assert!(!super::WAVE_PAIRS_HERE.get()));
+            assert!(super::WAVE_PAIRS_HERE.get());
+        });
+        assert!(!super::WAVE_PAIRS_HERE.get());
+    }
+
+    #[test]
+    fn sync_full_matches_histogram_exposure_program() {
+        let defaults = "CS_Shadow,RasterClassification,Skinning,BatchCull,CS_HairTile,CS_SSS,Blendshape,StickyLips,EyeCap,LuminanceFromHistogram";
+        assert!(super::sync_full_matches(
+            defaults,
+            b"x ComputeAverageDepthWeightedLuminanceFromHistogramCS_b3fd0161_Wrapped"
+        ));
+        assert!(!super::sync_full_matches(
+            defaults,
+            b"x CS_FinalGather_0_1_1_0_a1d0fa7d_Wrapped"
+        ));
+    }
+
+    #[test]
+    fn wave_wide_scc_branch_arms_preserve_store_exec_guards() {
+        for on_set in [false, true] {
+            let (branch, fallthrough, taken) = if on_set {
+                (0xbf85_0004u32, 1u32, 2u32)
+            } else {
+                (0xbf84_0004u32, 2u32, 1u32)
+            };
+            let words = [
+                0xBE85_0380u32,
+                0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+                125 << 25,
+                0xbf8c_0000,
+                0x3402_0082,
+                0x7d88_0000,
+                0xbe8c_246a,
+                0xbf88_000a,
+                0x7d84_0001,
+                0x8792_7e6a,
+                branch,
+                0x7e04_0280 | fallthrough,
+                0xe070_1000,
+                0x8002_0201,
+                0xbf82_0003,
+                0x7e04_0280 | taken,
+                0xe070_1000,
+                0x8002_0201,
+                0xbefe_040c,
+                S_ENDPGM,
+            ];
+            let native = super::NativeProgram {
+                stage: super::HwStage::Cs,
+                wave64: true,
+                vgprs: 16,
+                layout: vec![
+                    crate::RootParam {
+                        root: crate::RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    crate::RootParam {
+                        root: crate::RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![crate::UsedResource {
+                    kind: crate::ResourceType::Uav,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [64, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+            let form = crate::ir::without_skips(&p, false).expect("removable EXEC skip");
+            let st = crate::structure::structure(&form).expect("structure");
+            let mut stores = 0;
+            for (block, guards) in form.blocks.iter().zip(&st.guards) {
+                for (inst, guard) in block.insts.iter().zip(guards) {
+                    if inst.name() == "buffer_store_dword" {
+                        stores += 1;
+                        assert!(guard.is_some(), "store at {:#x} lost EXEC", inst.machine.offset);
+                    }
+                }
+            }
+            assert_eq!(stores, 2);
+        }
     }
 }

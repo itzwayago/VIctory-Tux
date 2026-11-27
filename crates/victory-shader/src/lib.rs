@@ -26,9 +26,10 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-/// (0x4c00_0001 and up: the Linux tree's, with #927's half views and the
-/// raw typed loads; upstream's own numbers stay below.)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0002;
+/// (0x4c00_0001 and up: the Linux tree's, with #927's half views, raw
+/// typed loads guarded by `raw_views() != 0`, SDWA 16-bit sext, wave-wide
+/// SCC store guards, and water paired wave64 reductions.)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0003;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
