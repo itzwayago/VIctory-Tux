@@ -1,6 +1,6 @@
 # Tested & Rejected Configurations
 
-Every optimization in **VIctory-Tux** is kept only if it passes A/B benchmarking (`tools/bench_parse.py`) and zero-error kernel/runtime stability checks (`dmesg` `NVRM/Xid`, `vkd3d_wave64=0`, no torn geometry or broken skin/faces). Below are **17 tested changes that were rejected** and disabled by default in `linux/play.sh`.
+Every optimization in **VIctory-Tux** is kept only if it passes A/B benchmarking (`tools/bench_parse.py`), visual inspection across outdoor and dense indoor scenes, and zero-error kernel/runtime stability checks (`dmesg` `NVRM/Xid`, `vkd3d_wave64=0`, no torn geometry or broken surfaces). Below are **28 tested changes that were rejected** and disabled or removed in `linux/play.sh` and the runtime.
 
 | # | Setting / Change | Tested Result | Why Rejected |
 |---|---|---|---|
@@ -20,7 +20,18 @@ Every optimization in **VIctory-Tux** is kept only if it passes A/B benchmarking
 | 14 | `VICTORY_CARD_AWAKE=1` | Extra CPU overhead, lower p10 | Keeping card-check worker spinning competes with prepare/submit threads on 6c/12t CPUs. |
 | 15 | `VICTORY_LAND_THREADS=4` on 6c/12t + `ASYNC_SUBMIT=1` | Lower `p10` / `1% low` | Oversubscribes 6 physical cores alongside `ASYNC_SUBMIT=1` and `PIPELINE_WORKERS`; `LAND_THREADS=3` wins cleanly. |
 | 16 | `Proton-CachyOS x86_64_v4-llvm` (AVX-512) on Rocket Lake | **`-8%` FPS** (`14.13` vs `15.32`) | AVX-512 instructions trigger Rocket Lake clock/power throttling; `x86_64_v3` is consistently faster. |
-| 17 | `fast` (`720p x0.67`) + `gamescope` `NIS` | Heavily pixelated image, minor FPS delta | Excessive aliasing/shimmering on `1440p` displays compared to `balanced` (`936p x0.67`) + `gamescope` `FSR`. |
+| 17 | `fast` (`720p x0.67`) + `gamescope` `NIS` | Heavily pixelated image, minor FPS delta | Excessive aliasing/shimmering on `1440p` displays compared to `gamescope` `FSR` (`--sharpness 4`). |
+| 18 | Removed experiment: water tiled-light skip (`WATER_LIGHT=0`) | Dark brown/black water + `Xid 109` | Skipping `CS_TransmissionVolumetrics_Tiled*` corrupts close-up water shading and destabilizes NVIDIA scheduling; removed from runtime. |
+| 19 | Removed experiment: temporal volumetric scatter thinning (`THIN_SCATTER=2`) | Cloud projection over characters + `Xid 109` | Running `CS_Gather_Classified*` every second frame causes foreground volumetric ghosting during camera rotation and reproduces `Xid 109` on dense outdoor transitions; removed from runtime. |
+| 20 | `VICTORY_CAST_E5=1` | Dark muddy close-up water, 0 median FPS gain | Zero-copy `R32_UINT -> R9G9B9E5_SHAREDEXP` SRV aliasing darkens water shading under vkd3d-proton; disabled by default. |
+| 21 | `VICTORY_UP_QUEUE=1` | 31+ `intermapRegisterDmaMapping` -> `Xid 109` | Separate upload command queue triggers NVIDIA `620.x` DMA mapping storm and GPU context timeout under `INPLACE=1`. |
+| 22 | `VKD3D_SWAPCHAIN_LATENCY_FRAMES=1` | `behind` thread `28 -> 94 ms/frame` | Tight swapchain latency cap starves the async submission pipeline under Wine/gamescope. |
+| 23 | `VICTORY_LATE_WAIT=3` + `VICTORY_HEAP_ROUND=64` | `-17%` FPS, `behind` thread `95–99 ms` | Extra submission deferral and coarse heap rounding stall CPU-to-GPU pipelining. |
+| 24 | `VICTORY_NAN_SCRUB=1` + 4 billboard `VICTORY_LEAVE_OUT` hashes | Ghost/translucent face artifacts + cold cache rebuilds | Dropping extra billboard passes or scrubbing NaNs broadly alters indoor character shading; kept off by default (`02384a60fda6f2d0` only). |
+| 25 | `VICTORY_CARD_BUFFERS_MIN_KB=64` (on 8 GB GPUs) | 6x more GPU hash/cmp (`12/51 -> 125/307`), `+220 MB` copies, `128` refused | Too low a threshold floods the card-buffer budget on 8 GB cards; **`256 KiB`** yields `0` refused buffers and minimal GPU compare cost. |
+| 26 | Always-on strict VRAM eviction (`VICTORY_VRAM_STRICT_EVICT=1`) without mip-drop | `41,000–53,500` `no-room` texture re-uploads | Thrashing texture uploads on 8 GB VRAM; made opt-in and replaced by selective `VICTORY_TEXTURE_MIP_DROP=1` (`MIN_SIZE=2048`) + `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024`. |
+| 27 | `VICTORY_AMBIENT_SPECULAR=1` + `VICTORY_PORT_CONSTANTS_ORDER=1` (and `_ALONE=1`) | `-22%` median FPS in dense indoor scenes, 2x copyback wait (`12.3 -> 24.1 ms`) | Inserts ~`1,800` indirect draw clamps/frame on GPU and adds a top-edge tint/band in dense `4k–6k` draw interiors; both set to `0` by default. |
+| 28 | Default `VICTORY_FETCH_CHECK=1` & `storage/settings/settings.xml` | Extra readback overhead / ignored file | `FETCH_CHECK=1` adds unnecessary verification cost on steady frames when `WC_NO_BACK=1` is active (now opt-in for debugging); Series S builds do not read `settings.xml`. |
 
 ---
 

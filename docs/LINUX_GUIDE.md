@@ -1,6 +1,6 @@
 # Linux & GPU Tuning Guide
 
-This document details every Linux-specific workaround, driver quirk, Proton build choice, and memory optimization verified for **VIctory-Tux** on **Linux 7.x**, **NVIDIA 620.x**, and **AMD Mesa RADV**.
+This document details every Linux-specific workaround, driver quirk, Proton build choice, and memory/CPU/GPU optimization verified for **VIctory-Tux** on **Linux 7.x**, **NVIDIA 620.x**, and **AMD Mesa RADV**.
 
 ---
 
@@ -28,7 +28,7 @@ The guest title pins critical threads assuming SMT siblings sit consecutively (`
 
 ### Thread Oversubscription on 6c/12t CPUs
 When asynchronous submission (`VICTORY_ASYNC_SUBMIT=1`) is enabled, spawning too many landing and pipeline worker threads starves the main submission/preparing lanes:
-- Measured on 6c/12t (i5-11400F): `VICTORY_LAND_THREADS=3` + `VICTORY_PIPELINE_WORKERS=2` outperformed `LAND_THREADS=4..6` (`15.61 FPS` stable vs frame spikes).
+- Measured on 6c/12t (i5-11400F): `VICTORY_LAND_THREADS=3` + `VICTORY_PIPELINE_WORKERS=2` outperformed `LAND_THREADS=4..6`.
 - `linux/play.sh` scales these automatically based on detected physical cores (`<= 6`, `<= 10`, `> 10`).
 
 ---
@@ -45,20 +45,24 @@ export VKD3D_SWAPCHAIN_PRESENT_MODE="IMMEDIATE"
 ```
 - **Why `VKD3D_DISABLE_EXTENSIONS`?** `VK_NV_raw_access_chains` and `VK_EXT_descriptor_heap` on `620.x` trigger pipeline compilation stalls or invalid descriptor indexing under translated DXIL compute shaders.
 - **Why `VKD3D_CONFIG` excludes `single_queue`?** Forcing `single_queue` collapses async copy/compute concurrency (`+5 ms` GPU waits, drops FPS by ~9%).
-- **Why `nodxr` by default?** Hardware DXR emulation through vkd3d on 8 GB NVIDIA GPUs hits VRAM exhaustion and driver stability limits; the title's own software RT mode can still be explored with `--rt` (which removes `nodxr` and switches `VICTORY_RT_MISS=0`), though expect high VRAM pressure on 8 GB cards.
+- **Why `nodxr` + `VICTORY_SKIP_RT=1` by default?** Hardware DXR emulation through vkd3d on 8 GB NVIDIA GPUs hits VRAM exhaustion and driver stability limits. Narrowed `VICTORY_SKIP_RT=1` skips unused hardware BVH/RT shadow passes while preserving screen-space voxel/probe passes; pass `--rt` to test title RT (`VICTORY_RT_MISS=0`, `VICTORY_SKIP_RT=0`, removes `nodxr`).
 
-### Root Cause of NVIDIA `Xid 109` & Fix in `c3ebb79`
-Upstream shader forks tested on AMD RDNA 3 added broad forced Wave64 shader lists (`cool_fox 3c1f8bd`). On NVIDIA GPUs running through `vkd3d-proton`, expanding those compute/graphics shaders triggered warp scheduling hangs (`NVRM: Xid (PCI:...): 109, Ch ..., Stopped processing`). Commit `c3ebb79` removes the problematic forced-wide table while retaining `wide_last` Wave32 optimizations, yielding `0` `Xid` errors over 10.7+ minute continuous runs.
+### Root Cause of NVIDIA `Xid 109` & Fixes
+- Upstream shader forks tested on AMD RDNA 3 added broad forced Wave64 shader lists (`cool_fox 3c1f8bd`). On NVIDIA GPUs running through `vkd3d-proton`, expanding those compute/graphics shaders triggered warp scheduling hangs (`NVRM: Xid 109`). Commit `c3ebb79` removed the forced-wide table while retaining `wide_last` Wave32 optimizations.
+- In `v0.2.0`, `VICTORY_SLOT_BIAS=1` was also fixed to cover `tbuffer_load_format_*` raw views and `Fetched`/`Phi`/`Select`/`Lanes`/`LanePhi` descriptor chains, cutting off-element view copies by **99.94%** (`1,984 -> 1.3/frame`) and GPU hash/compare passes by **87%** with zero HDR NaNs or `Xid 109`.
 
 ---
 
-## 4. 8 GB VRAM & 256 MiB BAR1 Tuning
+## 4. 8 GB VRAM, CPU Pipeline & Resolution Sweet Spot (`v0.2.0`)
 
-With only `8,192 MiB` VRAM and `256 MiB` Resizable-BAR/BAR1 aperture on PCIe 3.0 x16 cards (e.g., RTX 2060 SUPER without full ReBAR):
-1. **Card-buffer budget (`VICTORY_CARD_BUFFERS_MIN_KB=64`, `VICTORY_CARD_BUFFERS_MB=1024`):** Large `1 MiB` thresholds miss hot smaller buffers, forcing CPU readbacks, while `4096 MiB` limits blow 8 GB VRAM budgets. `64 KiB / 1024 MiB` fits comfortably and eliminates texture eviction loops.
-2. **Pool cap (`VICTORY_TEXTURE_ROOM_PERCENT=92`, `VICTORY_TEXTURE_STAGE_MB=192`):** Leaves ~600–700 MiB margin for swapchain, desktop compositor, and vkd3d scratch allocations (VRAM plateaus cleanly around `7,791 MiB` instead of spilling to PCIe shared memory).
-3. **`VICTORY_INPLACE=1` (`VK_EXT_external_memory_host`):** Avoids staging buffer copies for eligible mapped buffers (~`+2–3 ms` saved per frame). Note that NVIDIA `620.70.06` may emit a single harmless `NVRM: intermapRegisterDmaMapping` warning in `dmesg`; if a kernel or GPU setup shows instability, pass `VICTORY_INPLACE=0` or use `./linux/play.sh safe`.
-4. **`VICTORY_WAIT_RESIDENT=0`:** Prevents Wine memory residency barriers from stalling the main thread for `50+ seconds`.
+With `8,192 MiB` VRAM and `256 MiB` PCIe BAR1 aperture (e.g., RTX 2060 SUPER without full ReBAR):
+1. **Descriptor-heap tracking (`VICTORY_PORT_DESCRIPTORS=1`, `EVERY=32`, `CHECK=2`):** Hooks Wine's `ucrtbase` `memcpy`/`memmove`/`memcpy_s`/`RtlCopyMemory` and dynamic `GetProcAddress` descriptor writers alongside title stores, slashing `desc heap sync` from `15.1 ms` to **`3.4 ms`** (`desc asking`: `9.5 -> 0.1 ms`, `0.00 missed/frame` in steady state).
+2. **Write-combined copyback & async readback (`VICTORY_WC_NO_BACK=1 MIN_KB=64`, `VICTORY_TEXBACK_ASYNC=1`):** Leaves GPU-only write-combined buffers on the card and tiles texture readbacks asynchronously with reusable scratch buffers, cutting copyback time from `24.7 ms` to **`6.1–12.3 ms`**.
+3. **Slot bias & named-only tables (`VICTORY_SLOT_BIAS=1`, `VICTORY_TABLE_NAMED_ONLY=1`, `VICTORY_DYNAMIC_SLOTS=393216`, `VICTORY_MAX_PRELUDES=32`):** Eliminates `~82,000` redundant descriptor table copies/frame and `~99.9%` of off-element view copies without cache invalidation.
+4. **8 GB VRAM stability without texture starvation:** Combining **`VICTORY_CARD_BUFFERS_MIN_KB=256`** (`1024 MiB` max), **`VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024`**, **`VICTORY_TEXTURE_MIP_DROP=1`** (`MIN_SIZE=2048` on 8 GB GPUs only), `VICTORY_TEXTURE_ROOM_PERCENT=92`, `VICTORY_TEXTURE_STAGE_MB=192`, `VICTORY_MAX_ANISO=4`, `VICTORY_MIP_BIAS=0.25`, and 3-tier priority `TextureQueue` drops `no-room` evictions and refused buffers to **`0`**.
+5. **Resolution + `gamescope` FSR sweet spot (`balanced` = `1280x720 x0.80` + FSR sharpness 4):** On `series-s`, `VICTORY_UPSCALER=6` must be set for `VICTORY_RENDER_SCALE` to take effect. Rendering at `1280x720 * 0.80` (`1024x576` internal) and upscaling to native `1440p`/`1080p` via `gamescope -F fsr --sharpness 4` cuts full-res TAA2/post-FX pixel bandwidth and render-target VRAM by **-41%** compared to `1664x936`, while keeping crisp HUD, text, and edges. Use `perf720` (`x0.70`) for maximum FPS headroom or `sharp` (`1664x936 x0.67`) on 12 GB+ GPUs.
+6. **Balanced lighting without indoor copyback spikes:** `VICTORY_AMBIENT=0.75`, `VICTORY_AMBIENT_FLOOR=0.22`, `VICTORY_AMBIENT_AIR=0.8`, **`VICTORY_AMBIENT_SPECULAR=0`**, and **`VICTORY_PORT_CONSTANTS_ORDER=0`** preserve daylight sun highlights (no bloom feedback) and clean indoor ceilings while avoiding ~`1,800` per-frame GPU clamp barriers (`+22%` median FPS in dense indoor scenes).
+7. **`VICTORY_INPLACE=1` (`VK_EXT_external_memory_host`) & `VICTORY_WAIT_RESIDENT=0`:** Avoids staging buffer copies (`+2–3 ms` saved) and eliminates `50+ s` Wine residency stalls. If a kernel or GPU setup shows DMA issues under `INPLACE=1`, override with `VICTORY_INPLACE=0` or `./linux/play.sh safe`.
 
 ---
 

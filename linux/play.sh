@@ -4,15 +4,15 @@
 # automatic SMT topology detection, headless gamescope fallback, and A/B profiles.
 #
 # Usage:
-#   ./linux/play.sh [balanced|perf936|sharp|1080p|1440p-fsr|fast|turbo|safe] [options]
+#   ./linux/play.sh [balanced|perf720|fast|perf936|sharp|1080p|1440p-fsr|turbo|safe] [options]
 #
 # Profiles:
-#   balanced (default)      -- Series S, 1664x936, scale 0.67 (~1115x627), best FPS/clarity balance
-#   perf936                 -- Series S, 1664x936, scale 0.58 + gamescope FSR -> native output
-#   sharp                   -- Series S, 1664x936, scale 0.75 + gamescope FSR -> native output
+#   balanced (default)      -- Series S, 1280x720, scale 0.80 (~1024x576) + gamescope FSR4 -> native output
+#   perf720 / fast          -- Series S, 1280x720, scale 0.70 (~896x504) + gamescope FSR4 (max FPS, crisp UI)
+#   perf936                 -- Series S, 1664x936, scale 0.60 (~998x562) + gamescope FSR4 -> native output
+#   sharp                   -- Series S, 1664x936, scale 0.67 (~1115x627) + gamescope FSR4 -> native output
 #   1080p                   -- Series S, 1920x1080, scale 0.67
-#   1440p-fsr               -- Series S, 1920x1080, scale 0.67 + gamescope FSR -> native output
-#   fast                    -- Series S, 1280x720, scale 0.67
+#   1440p-fsr               -- Series S, 1920x1080, scale 0.67 + gamescope FSR4 -> native output
 #   turbo                   -- Series S, 1280x720, scale 0.55 (minimum pixel load)
 #   safe                    -- Conservative fallback (RELAY=1, CARD_STEPS=0, INPLACE=0, SHADER_OPT=63)
 #
@@ -24,9 +24,9 @@
 #   --vkd3d=PATH            vkd3d-proton x64 directory (overrides Proton bundled vkd3d)
 #   --console=MODE          series-s (default) or series-x
 #   --gamescope             Enable hardware gamescope upscaling (FSR/NIS/SGSR)
-#   --no-gamescope          Disable gamescope even for sharp/perf936/1440p-fsr
+#   --no-gamescope          Disable gamescope even for balanced/perf720/perf936/sharp/1440p-fsr
 #   --gs-filter=NAME        fsr (default), nis, sgsr, linear, integer, nearest
-#   --gs-sharpness=N        0 (sharpest) .. 20 (softest), default 5
+#   --gs-sharpness=N        0 (sharpest) .. 20 (softest), default 4
 #   --gs-out=WxH            Output resolution for gamescope (default: auto-detected or 2560x1440)
 #   --gs-rate=HZ            Refresh rate for gamescope (default: auto-detected or 60)
 #   --gs-backend=MODE       auto (default), wayland, headless, sdl
@@ -34,8 +34,8 @@
 #   --gamemode              Wrap launch inside gamemoderun after gamescope -- (default: on)
 #   --no-gamemode           Disable gamemoderun
 #   --mangohud              Enable MangoHud overlay (--mangoapp with gamescope)
-#   --lit / --no-lit        Enable/disable constant ambient fill (default: on, VICTORY_AMBIENT=0.75)
-#   --rt                    Enable title ray tracing (sets VICTORY_RT_MISS=0; experimental on NVIDIA)
+#   --lit / --no-lit        Enable/disable ambient fill (default: on, VICTORY_AMBIENT=0.75)
+#   --rt                    Enable title ray tracing (sets VICTORY_RT_MISS=0, VICTORY_SKIP_RT=0; experimental on NVIDIA)
 #   --fps60                 Raise frame interval cap to 60 FPS (VICTORY_FRAME_INTERVAL_MS=16.667)
 #   --dry-run               Print resolved paths and environment without launching
 #   -h, --help              Show this help and exit
@@ -81,7 +81,7 @@ FPS60=0
 DRY_RUN=0
 USE_GAMESCOPE=""
 GS_FILTER="${VICTORY_GS_FILTER:-fsr}"
-GS_SHARPNESS="${VICTORY_GS_SHARPNESS:-5}"
+GS_SHARPNESS="${VICTORY_GS_SHARPNESS:-4}"
 GS_OUT="${VICTORY_GS_OUT:-auto}"
 GS_RATE="${VICTORY_GS_RATE:-auto}"
 GS_BACKEND="${VICTORY_GS_BACKEND:-auto}"
@@ -92,7 +92,7 @@ EXTRA_ARGS=()
 
 for arg in "$@"; do
   case "$arg" in
-    fast|perf936|balanced|sharp|1080p|1440p-fsr|turbo|safe) PRESET="$arg" ;;
+    fast|perf720|perf936|balanced|sharp|1080p|1440p-fsr|turbo|safe) PRESET="$arg" ;;
     --gpu=*) GPU_PROFILE="${arg#*=}" ;;
     --game-dir=*) GAME_DIR="${arg#*=}" ;;
     --runtime=*) RT="${arg#*=}" ;;
@@ -192,11 +192,10 @@ else
 fi
 
 if [ -z "$USE_GAMESCOPE" ]; then
-  if [ "$PRESET" = "perf936" ] || [ "$PRESET" = "sharp" ] || [ "$PRESET" = "1440p-fsr" ]; then
-    USE_GAMESCOPE=1
-  else
-    USE_GAMESCOPE=0
-  fi
+  case "$PRESET" in
+    balanced|perf720|fast|perf936|sharp|1440p-fsr) USE_GAMESCOPE=1 ;;
+    *) USE_GAMESCOPE=0 ;;
+  esac
 fi
 
 [ -n "$PROTON" ] && [ -x "$PROTON/bin/wine" ] || {
@@ -304,7 +303,11 @@ case "$GPU_PROFILE" in
     export DXVK_CONFIG="${DXVK_CONFIG:-dxgi.hideNvidiaGpu = False}"
     export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains,VK_EXT_descriptor_heap}"
     if [ "$PRESET" != "safe" ]; then
-      export VKD3D_CONFIG="${VKD3D_CONFIG-no_staggered_submit,force_static_cbv,memory_allocator_skip_clear,nodxr}"
+      if [ "$RT_ON" = 1 ]; then
+        export VKD3D_CONFIG="${VKD3D_CONFIG-no_staggered_submit,force_static_cbv,memory_allocator_skip_clear}"
+      else
+        export VKD3D_CONFIG="${VKD3D_CONFIG-no_staggered_submit,force_static_cbv,memory_allocator_skip_clear,nodxr}"
+      fi
       export VKD3D_SWAPCHAIN_PRESENT_MODE="${VKD3D_SWAPCHAIN_PRESENT_MODE-IMMEDIATE}"
     fi
     export __GL_SHADER_DISK_CACHE=1
@@ -359,20 +362,28 @@ d() { export "$1=${!1-$2}"; }
 # Core Linux + Wine correctness defaults
 d VICTORY_THIN 0
 d VICTORY_UPSCALER 6
-d VICTORY_FETCH_CHECK 1
 d VICTORY_LAND_ECHO 0
 d VICTORY_SHOW_AFTER 1
-d VICTORY_PORT_DESCRIPTORS 0
 d VICTORY_PIPELINE_BOOK 1
 d VICTORY_AMBIENT_SETTLE 250,3
-d VICTORY_AMBIENT_AIR 1.5
+d VICTORY_AMBIENT_SPECULAR 0
+d VICTORY_AMBIENT_FLOOR 0.22
+d VICTORY_AMBIENT_AIR 0.8
 d VICTORY_XMA_REFILL 1
 d VICTORY_WAIT_RESIDENT 0
+d VICTORY_TEXBACK_ASYNC 1
+d VICTORY_LEAVE_OUT 02384a60fda6f2d0
 
 if [ "$RT_ON" = 1 ]; then
   d VICTORY_RT_MISS 0
+  d VICTORY_SKIP_RT 0
 else
   d VICTORY_RT_MISS 1
+  if [ "$PRESET" = "safe" ]; then
+    d VICTORY_SKIP_RT 0
+  else
+    d VICTORY_SKIP_RT 1
+  fi
 fi
 
 # Per-GPU memory and dynamic heap defaults
@@ -381,49 +392,70 @@ case "$GPU_PROFILE" in
     if [ "$PRESET" = "safe" ]; then
       d VICTORY_CARD_BUFFERS_MIN_MB 1
       d VICTORY_CARD_BUFFERS_MB 1024
+      d VICTORY_TEXTURE_MIP_DROP 0
     else
       if [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ]; then
-        d VICTORY_CARD_BUFFERS_MIN_KB 64
+        d VICTORY_CARD_BUFFERS_MIN_KB 256
       fi
       d VICTORY_CARD_BUFFERS_MB 1024
+      d VICTORY_TEXTURE_MIP_DROP 1
+      d VICTORY_TEXTURE_MIP_DROP_MIN_SIZE 2048
     fi
+    d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1024
     d VICTORY_MEMORY_CARD_MB 1024
     d VICTORY_TEXTURE_ROOM_PERCENT 92
     d VICTORY_TEXTURE_STAGE_MB 192
-    d VICTORY_DYNAMIC_SLOTS 524288
+    d VICTORY_DYNAMIC_SLOTS 393216
+    d VICTORY_MAX_PRELUDES 32
     d VICTORY_SPLIT_LDS_OPT 1
     ;;
   nvidia-12gb)
-    [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 64
+    [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 256
     d VICTORY_CARD_BUFFERS_MB 1536
+    d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1024
     d VICTORY_MEMORY_CARD_MB 1536
     d VICTORY_TEXTURE_ROOM_PERCENT 94
     d VICTORY_TEXTURE_STAGE_MB 256
-    d VICTORY_DYNAMIC_SLOTS 524288
+    d VICTORY_TEXTURE_MIP_DROP 0
+    d VICTORY_DYNAMIC_SLOTS 393216
+    d VICTORY_MAX_PRELUDES 32
     d VICTORY_SPLIT_LDS_OPT 1
     ;;
   nvidia-16gb)
-    [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 64
+    [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 256
     d VICTORY_CARD_BUFFERS_MB 2048
+    d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1024
     d VICTORY_MEMORY_CARD_MB 2048
     d VICTORY_TEXTURE_ROOM_PERCENT 94
     d VICTORY_TEXTURE_STAGE_MB 384
-    d VICTORY_DYNAMIC_SLOTS 524288
+    d VICTORY_TEXTURE_MIP_DROP 0
+    d VICTORY_DYNAMIC_SLOTS 393216
+    d VICTORY_MAX_PRELUDES 32
     d VICTORY_SPLIT_LDS_OPT 1
     ;;
   amd)
-    [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 64
+    [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 256
+    d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1024
     if [ "$DETECTED_VRAM_MB" -le 9000 ]; then
       d VICTORY_CARD_BUFFERS_MB 1024
       d VICTORY_MEMORY_CARD_MB 1024
       d VICTORY_TEXTURE_ROOM_PERCENT 92
       d VICTORY_TEXTURE_STAGE_MB 192
+      if [ "$PRESET" = "safe" ]; then
+        d VICTORY_TEXTURE_MIP_DROP 0
+      else
+        d VICTORY_TEXTURE_MIP_DROP 1
+        d VICTORY_TEXTURE_MIP_DROP_MIN_SIZE 2048
+      fi
     else
       d VICTORY_CARD_BUFFERS_MB 2048
       d VICTORY_MEMORY_CARD_MB 2048
       d VICTORY_TEXTURE_ROOM_PERCENT 94
       d VICTORY_TEXTURE_STAGE_MB 384
+      d VICTORY_TEXTURE_MIP_DROP 0
     fi
+    d VICTORY_DYNAMIC_SLOTS 393216
+    d VICTORY_MAX_PRELUDES 32
     d VICTORY_SPLIT_LDS_OPT 0
     ;;
 esac
@@ -451,135 +483,89 @@ d VICTORY_CARD_AWAKE 0
 d VICTORY_UPLOAD_AHEAD 1
 d VICTORY_D3D12_DRED faults
 
+# Resolution and scale per profile
 case "$PRESET" in
-  fast)
+  balanced)
     d VICTORY_OUTPUT 1280x720
-    d VICTORY_RENDER_SCALE 0.67
-    d VICTORY_RELAY 2
-    d VICTORY_CARD_STEPS 2
-    d VICTORY_PORT_GUARD 1
-    d VICTORY_PORT_JOURNAL 1
-    d VICTORY_PORT_CONSTANTS 1
-    d VICTORY_PORT_CBV 1
-    d VICTORY_TABLE_CONSTANTS 0
-    d VICTORY_COPIES_IN_PLACE 0
-    d VICTORY_INPLACE 1
-    d VICTORY_ASYNC_SUBMIT 1
-    d VICTORY_SUBMIT_FRAMES 2
-    d VICTORY_MESH_LAUNCH 0
-    d VICTORY_MESH_DYN_COUNTS 1
-    d VICTORY_SHADER_OPT 447
+    d VICTORY_RENDER_SCALE 0.80
+    ;;
+  perf720|fast)
+    d VICTORY_OUTPUT 1280x720
+    d VICTORY_RENDER_SCALE 0.70
     ;;
   perf936)
     d VICTORY_OUTPUT 1664x936
-    d VICTORY_RENDER_SCALE 0.58
-    d VICTORY_RELAY 2
-    d VICTORY_CARD_STEPS 2
-    d VICTORY_PORT_GUARD 1
-    d VICTORY_PORT_JOURNAL 1
-    d VICTORY_PORT_CONSTANTS 1
-    d VICTORY_PORT_CBV 1
-    d VICTORY_TABLE_CONSTANTS 0
-    d VICTORY_COPIES_IN_PLACE 0
-    d VICTORY_INPLACE 1
-    d VICTORY_ASYNC_SUBMIT 1
-    d VICTORY_SUBMIT_FRAMES 2
-    d VICTORY_MESH_LAUNCH 0
-    d VICTORY_MESH_DYN_COUNTS 1
-    d VICTORY_SHADER_OPT 447
-    ;;
-  balanced)
-    d VICTORY_OUTPUT 1664x936
-    d VICTORY_RENDER_SCALE 0.67
-    d VICTORY_RELAY 2
-    d VICTORY_CARD_STEPS 2
-    d VICTORY_PORT_GUARD 1
-    d VICTORY_PORT_JOURNAL 1
-    d VICTORY_PORT_CONSTANTS 1
-    d VICTORY_PORT_CBV 1
-    d VICTORY_TABLE_CONSTANTS 0
-    d VICTORY_COPIES_IN_PLACE 0
-    d VICTORY_INPLACE 1
-    d VICTORY_ASYNC_SUBMIT 1
-    d VICTORY_SUBMIT_FRAMES 2
-    d VICTORY_MESH_LAUNCH 0
-    d VICTORY_MESH_DYN_COUNTS 1
-    d VICTORY_SHADER_OPT 447
+    d VICTORY_RENDER_SCALE 0.60
     ;;
   sharp)
     d VICTORY_OUTPUT 1664x936
-    d VICTORY_RENDER_SCALE 0.75
-    d VICTORY_RELAY 2
-    d VICTORY_CARD_STEPS 2
-    d VICTORY_PORT_GUARD 1
-    d VICTORY_PORT_JOURNAL 1
-    d VICTORY_PORT_CONSTANTS 1
-    d VICTORY_PORT_CBV 1
-    d VICTORY_TABLE_CONSTANTS 0
-    d VICTORY_COPIES_IN_PLACE 0
-    d VICTORY_INPLACE 1
-    d VICTORY_ASYNC_SUBMIT 1
-    d VICTORY_SUBMIT_FRAMES 2
-    d VICTORY_MESH_LAUNCH 0
-    d VICTORY_MESH_DYN_COUNTS 1
-    d VICTORY_SHADER_OPT 447
+    d VICTORY_RENDER_SCALE 0.67
     ;;
   1080p|1440p-fsr)
     d VICTORY_OUTPUT 1920x1080
     d VICTORY_RENDER_SCALE 0.67
-    d VICTORY_RELAY 2
-    d VICTORY_CARD_STEPS 2
-    d VICTORY_PORT_GUARD 1
-    d VICTORY_PORT_JOURNAL 1
-    d VICTORY_PORT_CONSTANTS 1
-    d VICTORY_PORT_CBV 1
-    d VICTORY_TABLE_CONSTANTS 0
-    d VICTORY_COPIES_IN_PLACE 0
-    d VICTORY_INPLACE 1
-    d VICTORY_ASYNC_SUBMIT 1
-    d VICTORY_SUBMIT_FRAMES 2
-    d VICTORY_MESH_LAUNCH 0
-    d VICTORY_MESH_DYN_COUNTS 1
-    d VICTORY_SHADER_OPT 447
     ;;
   turbo)
     d VICTORY_OUTPUT 1280x720
     d VICTORY_RENDER_SCALE 0.55
-    d VICTORY_RELAY 2
-    d VICTORY_CARD_STEPS 2
-    d VICTORY_PORT_GUARD 1
-    d VICTORY_PORT_JOURNAL 1
-    d VICTORY_PORT_CONSTANTS 1
-    d VICTORY_PORT_CBV 1
-    d VICTORY_TABLE_CONSTANTS 0
-    d VICTORY_COPIES_IN_PLACE 0
-    d VICTORY_INPLACE 1
-    d VICTORY_ASYNC_SUBMIT 1
-    d VICTORY_SUBMIT_FRAMES 2
-    d VICTORY_MESH_LAUNCH 0
-    d VICTORY_MESH_DYN_COUNTS 1
-    d VICTORY_SHADER_OPT 447
     ;;
   safe)
     d VICTORY_OUTPUT 1664x936
     d VICTORY_RENDER_SCALE 0.67
-    d VICTORY_RELAY 1
-    d VICTORY_CARD_STEPS 0
-    d VICTORY_PORT_GUARD 0
-    d VICTORY_PORT_JOURNAL 0
-    d VICTORY_PORT_CONSTANTS 0
-    d VICTORY_PORT_CBV 0
-    d VICTORY_TABLE_CONSTANTS 0
-    d VICTORY_COPIES_IN_PLACE 1
-    d VICTORY_INPLACE 0
-    d VICTORY_ASYNC_SUBMIT 0
-    d VICTORY_SUBMIT_FRAMES 1
-    d VICTORY_MESH_LAUNCH 0
-    d VICTORY_MESH_DYN_COUNTS 0
-    d VICTORY_SPLIT_LDS_OPT 0
-    d VICTORY_SHADER_OPT 63
     ;;
 esac
+
+# Renderer optimization stack (all active profiles vs conservative safe fallback)
+if [ "$PRESET" = "safe" ]; then
+  d VICTORY_FETCH_CHECK 1
+  d VICTORY_RELAY 1
+  d VICTORY_CARD_STEPS 0
+  d VICTORY_PORT_GUARD 0
+  d VICTORY_PORT_JOURNAL 0
+  d VICTORY_PORT_CONSTANTS 0
+  d VICTORY_PORT_CONSTANTS_ORDER 1
+  d VICTORY_PORT_CBV 0
+  d VICTORY_PORT_DESCRIPTORS 0
+  d VICTORY_TABLE_CONSTANTS 0
+  d VICTORY_TABLE_NAMED_ONLY 0
+  d VICTORY_SLOT_BIAS 0
+  d VICTORY_WC_NO_BACK 0
+  d VICTORY_COPIES_IN_PLACE 1
+  d VICTORY_INPLACE 0
+  d VICTORY_ASYNC_SUBMIT 0
+  d VICTORY_SUBMIT_FRAMES 1
+  d VICTORY_MESH_LAUNCH 0
+  d VICTORY_MESH_DYN_COUNTS 0
+  d VICTORY_SPLIT_LDS_OPT 0
+  d VICTORY_SHADER_OPT 63
+else
+  d VICTORY_FETCH_CHECK 0
+  d VICTORY_RELAY 2
+  d VICTORY_CARD_STEPS 2
+  d VICTORY_PORT_GUARD 1
+  d VICTORY_PORT_JOURNAL 1
+  d VICTORY_PORT_CONSTANTS 1
+  d VICTORY_PORT_CONSTANTS_ORDER 0
+  d VICTORY_PORT_CBV 1
+  d VICTORY_PORT_DESCRIPTORS 1
+  d VICTORY_PORT_DESCRIPTORS_EVERY 32
+  d VICTORY_PORT_DESCRIPTORS_CHECK 2
+  d VICTORY_TABLE_CONSTANTS 0
+  d VICTORY_TABLE_NAMED_ONLY 1
+  d VICTORY_SLOT_BIAS 1
+  d VICTORY_WC_NO_BACK 1
+  d VICTORY_WC_NO_BACK_MIN_KB 64
+  d VICTORY_COPIES_IN_PLACE 0
+  d VICTORY_INPLACE 1
+  d VICTORY_ASYNC_SUBMIT 1
+  d VICTORY_SUBMIT_FRAMES 2
+  d VICTORY_MESH_LAUNCH 0
+  d VICTORY_MESH_DYN_COUNTS 1
+  d VICTORY_SHADER_OPT 447
+  d VICTORY_PIPELINE_WAIT_MS 0
+  d VICTORY_MAX_ANISO 4
+  d VICTORY_MIP_BIAS 0.25
+fi
 
 # Thread budget scaled by physical cores to prevent Wine/Linux oversubscription
 if [ "${VICTORY_ASYNC_SUBMIT:-0}" = "1" ] || [ "${VICTORY_THIN:-0}" = "1" ]; then
@@ -709,8 +695,9 @@ if [ "$DRY_RUN" = 1 ]; then
   if [ "$USE_GAMESCOPE" = 1 ]; then
     echo "Gamescope:         ${VICTORY_OUTPUT} -> ${GS_OUT}@${GS_RATE}Hz | backend=${RESOLVED_GS_BACKEND} (ask=${GS_BACKEND}) | filter=${GS_FILTER} sharpness=${GS_SHARPNESS}"
   fi
-  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}%"
-  echo "Renderer / Opts:   RELAY=$VICTORY_RELAY | CARD_STEPS=$VICTORY_CARD_STEPS | GUARD=$VICTORY_PORT_GUARD | JOURNAL=$VICTORY_PORT_JOURNAL | CONST=$VICTORY_PORT_CONSTANTS | CBV=${VICTORY_PORT_CBV:-0} | IN_PLACE=${VICTORY_COPIES_IN_PLACE:-1} | INPLACE=${VICTORY_INPLACE:-0} | MESH_DYN=${VICTORY_MESH_DYN_COUNTS:-0} | SPLIT_LDS=${VICTORY_SPLIT_LDS_OPT:-0} | SHADER_OPT=${VICTORY_SHADER_OPT:-63} | AWAKE=${VICTORY_CARD_AWAKE:-0} | WAIT_RES=$VICTORY_WAIT_RESIDENT"
+  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TARGETS_ROOM=${VICTORY_CARD_ROOM_FOR_TARGETS_MB:-unset}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}% | MIP_DROP=${VICTORY_TEXTURE_MIP_DROP:-0} (min=${VICTORY_TEXTURE_MIP_DROP_MIN_SIZE:-unset}) | DYN_SLOTS=${VICTORY_DYNAMIC_SLOTS:-unset}"
+  echo "Renderer / Opts:   RELAY=$VICTORY_RELAY | CARD_STEPS=$VICTORY_CARD_STEPS | GUARD=$VICTORY_PORT_GUARD | JOURNAL=$VICTORY_PORT_JOURNAL | CONST=$VICTORY_PORT_CONSTANTS (ORDER=${VICTORY_PORT_CONSTANTS_ORDER:-1}) | DESC=${VICTORY_PORT_DESCRIPTORS:-0} | SLOT_BIAS=${VICTORY_SLOT_BIAS:-0} | TABLE_NAMED=${VICTORY_TABLE_NAMED_ONLY:-0} | WC_NO_BACK=${VICTORY_WC_NO_BACK:-0} | SKIP_RT=${VICTORY_SKIP_RT:-0} | FETCH_CHECK=${VICTORY_FETCH_CHECK:-0} | INPLACE=${VICTORY_INPLACE:-0} | SHADER_OPT=${VICTORY_SHADER_OPT:-63}"
+  echo "Visual / Filter:   AMBIENT=${VICTORY_AMBIENT:-off} (SPEC=${VICTORY_AMBIENT_SPECULAR:-0}, FLOOR=${VICTORY_AMBIENT_FLOOR:-0}, AIR=${VICTORY_AMBIENT_AIR:-0}) | ANISO=${VICTORY_MAX_ANISO:-default} | MIP_BIAS=${VICTORY_MIP_BIAS:-0} | LEAVE_OUT=${VICTORY_LEAVE_OUT:-none}"
   echo "Caches / Data:     $RT/cache (texstore=$VICTORY_TEXTURE_STORE) | data=$RT/data"
   echo "Command:           ${FINAL_CMD[*]}"
   exit 0
@@ -723,7 +710,7 @@ if [ -d "$RT/data" ] && [ -n "$(ls -A "$RT/data" 2>/dev/null)" ]; then
 fi
 
 LOG="$RT/logs/run-$(date +%Y%m%d-%H%M%S)-$PRESET.log"
-echo "Launching [profile=$PRESET | gpu=$GPU_PROFILE | output=$VICTORY_OUTPUT | scale=$VICTORY_RENDER_SCALE | gamescope=$USE_GAMESCOPE ($GS_FILTER)]"
+echo "Launching [profile=$PRESET | gpu=$GPU_PROFILE | output=$VICTORY_OUTPUT | scale=$VICTORY_RENDER_SCALE | gamescope=$USE_GAMESCOPE ($GS_FILTER sharpness=$GS_SHARPNESS)]"
 echo "Log: $LOG"
 
 cd "$(dirname "$EXE")"
