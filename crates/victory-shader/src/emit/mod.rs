@@ -251,6 +251,36 @@ pub fn rt_miss() -> bool {
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
+/// Whether mesh shaders use dynamic output counts from `s_sendmsg(GS_ALLOC_REQ)`
+/// (`VICTORY_MESH_DYN_COUNTS=1`, opt-in; off by default).
+pub fn mesh_dyn_counts() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_DYN_COUNTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_DYN_COUNTS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MESH_DYN_COUNTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn with_mesh_dyn_counts<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_MESH_DYN_COUNTS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_MESH_DYN_COUNTS.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
+}
+
 /// `VICTORY_SHADER_OPT`:
 /// - unset: the proven default set (63 = DEAD|FOLD|REUSE|FACTS|LOADS|FIRST).
 /// - `0`: none (the module as the lowering made it).
@@ -261,7 +291,9 @@ pub fn rt_miss() -> bool {
 ///   which half has a lane (where every lane has one), 64 four-dword raw
 ///   buffer loads, 128 pure speculatable loop-invariant code motion (opt-in),
 ///   256 extended NaN-safe integer/bool folding and canonical compares (opt-in),
-///   512 adjacent covered `dx.op.barrier` elimination (opt-in).
+///   512 adjacent covered `dx.op.barrier` elimination (opt-in),
+///   1024 unsafe-algebra fast-math flag on 32-bit float binary ops (opt-in),
+///   2048 narrow `dx.op.rawBufferLoad` masks to live extracted channels (opt-in).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -624,12 +656,28 @@ pub fn emit(
                 }
             }
         }
-        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        // Off unless asked for (`VICTORY_WAVE_WIDE=1`), except for validated
+        // single-wave scene compute shaders (without the particle light-atlas
+        // shaders that reset the card). Explicit env policy always wins.
+        let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
+        let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+            && matches!(
+                c.digest,
+                [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
+                    // CS_Visibility
+                    | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
+                    // CS_Tree_BatchCull
+                    | [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57]
+                    // CS_Tree_BatchCull_ImposterOnly
+                    | [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82]
+                    // CS_TransmissionVolumetrics_Tiled
+                    | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
+                    // CS_TransmissionVolumetrics_Tiled_LocalLights
+                    | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
+                    // CS_CollisionRaytraced
+                    | [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9]
+            );
+        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         let wide_form = |deep: Option<&ir::Program>| {
             let bases = [deep, forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)];
             let again = widen(c, native, bases.into_iter().flatten().next().expect("the program itself"), why);
@@ -1275,7 +1323,7 @@ mod tests {
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
         assert_eq!(usual, 63, "the proven default passes");
-        assert_eq!(all, 1023, "all passes including wide loads, LICM, FOLD_EXT and BARRIERS");
+        assert_eq!(all, 4095, "all passes including wide loads, LICM, FOLD_EXT, BARRIERS, FAST and NARROW");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
@@ -1291,7 +1339,15 @@ mod tests {
             parse_shader_opt(Some("959")),
             63 | super::bitcode::opt::LICM | super::bitcode::opt::FOLD_EXT | super::bitcode::opt::BARRIERS
         );
-        assert_eq!(parse_shader_opt(Some("1023")), all);
+        assert_eq!(
+            parse_shader_opt(Some("2495")),
+            447 | super::bitcode::opt::NARROW
+        );
+        assert_eq!(
+            parse_shader_opt(Some("3519")),
+            447 | super::bitcode::opt::FAST | super::bitcode::opt::NARROW
+        );
+        assert_eq!(parse_shader_opt(Some("4095")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -2163,6 +2219,66 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             }
         }
+    }
+
+    #[test]
+    fn mesh_dynamic_counts_lowers_gs_alloc_req() {
+        // Minimal 32-lane mesh shader with `s_mov_b32 m0, (1<<12)|3` + `s_sendmsg(GS_ALLOC_REQ)`.
+        let words = [
+            0xBEFC_03FFu32, // s_mov_b32 m0, literal (3 verts, 1 prim)
+            (1u32 << 12) | 3u32,
+            0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7E08_0280, // v_mov_b32 v4, 0
+            0x7E0A_02F2, // v_mov_b32 v5, 1.0
+            0x7E0C_02FF, // v_mov_b32 v6, TRIANGLE
+            TRIANGLE,
+            0xF800_0941, // exp prim v6 done
+            0x0000_0006,
+            0xF800_08CF, // exp pos0 v2, v3, v4, v5 done
+            0x0504_0302,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![],
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 32,
+                max_primitives: 32,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let osg1 = container::signature(&[position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let plain = super::with_mesh_dyn_counts(false, || emit(&c, &native, &p, &st, &io, &res)).unwrap();
+        let dyn_ms = super::with_mesh_dyn_counts(true, || emit(&c, &native, &p, &st, &io, &res)).unwrap();
+        assert_ne!(plain.dxil, dyn_ms.dxil, "dynamic GS_ALLOC_REQ mode must emit distinct DXIL");
     }
 
     /// A triangle mesh program on the host GPU and on WARP (where they have

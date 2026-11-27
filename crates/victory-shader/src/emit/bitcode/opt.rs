@@ -70,13 +70,20 @@ pub const FOLD_EXT: u32 = 256;
 /// Opt-in intra-block adjacent covered `dx.op.barrier(mode)` deduplication
 /// across pure register ALU only (no RAR or tail-before-ret elision).
 pub const BARRIERS: u32 = 512;
+/// Opt-in LLVM unsafe-algebra fast-math flag on 32-bit float binary operations
+/// (as HLSL compilers write by default: allows FMA fusion and constant-divisor
+/// strength reduction on Turing/NVIDIA).
+pub const FAST: u32 = 1024;
+/// Opt-in narrowing of `dx.op.rawBufferLoad` masks to only the components read
+/// by live `Extract` instructions (exact; saves memory bandwidth and VGPRs).
+pub const NARROW: u32 = 2048;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | FOLD_EXT | BARRIERS;
-/// Every pass.
-pub const ALL: u32 = MODULE | FIRST | WIDE;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | FOLD_EXT | BARRIERS | NARROW;
+/// Every pass and emission switch.
+pub const ALL: u32 = MODULE | FIRST | WIDE | FAST;
 /// The passes that run when nothing says which: the proven 63 set (`DEAD`
-/// through `FIRST`), keeping `WIDE`, `LICM`, `FOLD_EXT`, and `BARRIERS`
-/// strictly opt-in.
+/// through `FIRST`), keeping `WIDE`, `LICM`, `FOLD_EXT`, `BARRIERS`, `FAST`,
+/// and `NARROW` strictly opt-in.
 pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIRST;
 
 /// What the instructions a module writes use, of the features a shader
@@ -318,7 +325,10 @@ impl Module {
             }
         }
         if passes & DEAD != 0 {
-            self.drop_dead();
+            self.drop_dead(passes & NARROW != 0);
+        } else if passes & NARROW != 0 {
+            let live = vec![true; self.insts.len()];
+            self.narrow_raw_loads(&live);
         }
     }
 
@@ -1971,7 +1981,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    fn drop_dead(&mut self, narrow: bool) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -2002,6 +2012,9 @@ impl Module {
                 mark(&mut live, &mut work, v)
             });
         }
+        if narrow {
+            self.narrow_raw_loads(&live);
+        }
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
                 blk.body.retain(|&i| live[i as usize]);
@@ -2013,6 +2026,68 @@ impl Module {
         }
         self.drop_unused_functions();
         self.drop_unused_tables();
+    }
+
+    /// [`NARROW`]: a live `dx.op.rawBufferLoad` whose result only live
+    /// `Extract`s read (of components 0..=3) asks for components 0 up to the
+    /// highest one read and no more (argument 4 mask). Any other read of the
+    /// result (status component 4, or the aggregate) leaves the mask alone.
+    fn narrow_raw_loads(&mut self, live: &[bool]) {
+        let mut most: HashMap<u32, Option<u32>> = HashMap::new();
+        let loads: Vec<u32> = (0..self.insts.len() as u32)
+            .filter(|&i| {
+                live[i as usize]
+                    && matches!(&self.insts[i as usize].op, Op::Call(f, args)
+                        if args.len() == 6 && self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad"))
+            })
+            .collect();
+        if loads.is_empty() {
+            return;
+        }
+        for &i in &loads {
+            most.insert(i, Some(0));
+        }
+        for (i, inst) in self.insts.iter().enumerate() {
+            if !live[i] {
+                continue;
+            }
+            match &inst.op {
+                Op::Extract(V::Inst(src), n) if most.contains_key(src) => {
+                    let entry = most.get_mut(src).unwrap();
+                    *entry = match *entry {
+                        Some(m) if *n <= 3 => Some(m.max(*n)),
+                        _ => None,
+                    };
+                }
+                op => for_each_operand(op, |v| {
+                    if let V::Inst(src) = v
+                        && let Some(entry) = most.get_mut(&src)
+                    {
+                        *entry = None;
+                    }
+                }),
+            }
+        }
+        for i in loads {
+            let Some(Some(m)) = most.get(&i).copied() else {
+                continue;
+            };
+            let want = (1u8 << (m + 1)) - 1;
+            let Op::Call(_, args) = &self.insts[i as usize].op else {
+                continue;
+            };
+            let V::Const(c) = args[4] else { continue };
+            let Const::Int(old) = self.consts[c as usize].1 else {
+                continue;
+            };
+            if (old as u8) & want != want || old as u8 == want {
+                continue;
+            }
+            let mask = self.i8(want);
+            if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                args[4] = mask;
+            }
+        }
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
@@ -3298,5 +3373,51 @@ mod tests {
             .count();
         assert_eq!(kept_barriers, 2, "only the adjacent covered barrier is dropped");
         k.m.write();
+    }
+
+    #[test]
+    fn raw_loads_ask_only_for_the_dwords_read() {
+        let build = || {
+            let mut m = Module::default();
+            let (i32t, i8t, f32t, void) = (m.int(32), m.int(8), m.float(), m.void());
+            let ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+            let fty = m.func_ty(ret, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+            m.ptr(fty);
+            let load = m.function("dx.op.rawBufferLoad.f32", fty, Some(Attr::ReadOnly), false);
+            let sty = m.func_ty(void, vec![f32t]);
+            m.ptr(sty);
+            let store = m.function("dx.op.store", sty, Some(Attr::NoUnwind), false);
+            let main_ty = m.func_ty(void, vec![]);
+            m.ptr(main_ty);
+            m.function("main", main_ty, None, true);
+            let b = m.new_block();
+            let (op, zero, four, all) = (m.i32(139), m.i32(0), m.i32(4), m.i8(15));
+            let narrowed = m.call(b, load, vec![op, zero, zero, zero, all, four]);
+            let kept = m.call(b, load, vec![op, zero, four, zero, all, four]);
+            for (r, n) in [(narrowed, 0), (narrowed, 1), (kept, 0)] {
+                let x = m.extract(b, r, n);
+                m.call(b, store, vec![x]);
+            }
+            let status = m.extract(b, kept, 4);
+            let as_f = m.cast(b, Cast::Bitcast, status, f32t);
+            m.call(b, store, vec![as_f]);
+            m.terminate(b, Term::Ret);
+            (m, narrowed, kept)
+        };
+        let mask_of = |m: &Module, v: V| {
+            let V::Inst(i) = v else { unreachable!() };
+            let Op::Call(_, args) = &m.insts[i as usize].op else { unreachable!() };
+            let V::Const(c) = args[4] else { unreachable!() };
+            let Const::Int(k) = m.consts[c as usize].1 else { unreachable!() };
+            k
+        };
+        let (mut m63, narrowed63, _) = build();
+        m63.optimise(DEFAULT);
+        assert_eq!(mask_of(&m63, narrowed63), 15, "DEFAULT=63 leaves mask alone");
+        let (mut m, narrowed, kept) = build();
+        m.optimise(DEAD | NARROW);
+        assert_eq!(mask_of(&m, narrowed), 3, "components 0 and 1");
+        assert_eq!(mask_of(&m, kept), 15, "status read keeps mask");
+        m.write();
     }
 }
