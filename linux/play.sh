@@ -1,33 +1,37 @@
 #!/usr/bin/env bash
-# Unified Linux launcher for VIctory-Tux (Proton/Wine + vkd3d-proton + gamescope + gamemode).
+# Unified Linux launcher for VIctory-Tux (Proton/Wine + vkd3d-proton + gamemode + optional gamescope).
 # Supports automatic GPU detection (NVIDIA 8GB/12GB/16GB+ and AMD RADV),
-# automatic SMT topology detection, headless gamescope fallback, and A/B profiles.
+# native PC temporal upscaling (AMD FSR 3.1.6 / 4.1.2 and NVIDIA DLSS SR),
+# automatic SMT topology detection, and visual-first A/B profiles.
 #
 # Usage:
 #   ./linux/play.sh [balanced|perf720|fast|perf936|sharp|1080p|1440p-fsr|turbo|safe] [options]
 #
 # Profiles:
-#   balanced (default)      -- Series S, 1280x720, scale 0.80 (~1024x576) + gamescope FSR4 -> native output
-#   perf720 / fast          -- Series S, 1280x720, scale 0.70 (~896x504) + gamescope FSR4 (max FPS, crisp UI)
-#   perf936                 -- Series S, 1664x936, scale 0.60 (~998x562) + gamescope FSR4 -> native output
-#   sharp                   -- Series S, 1664x936, scale 0.67 (~1115x627) + gamescope FSR4 -> native output
-#   1080p                   -- Series S, 1920x1080, scale 0.67
-#   1440p-fsr               -- Series S, 1920x1080, scale 0.67 + gamescope FSR4 -> native output
+#   balanced (default)      -- Series S, 1664x936, scale 0.67 (~1115x627), native sharpness
+#   perf720 / fast          -- Series S, 1280x720, scale 0.70 (~896x504), higher FPS
+#   perf936                 -- Series S, 1664x936, scale 0.60 (~998x562)
+#   sharp                   -- Series S, 1664x936, scale 0.67 (~1115x627)
+#   1080p                   -- Series S, 1920x1080, scale 0.67 (~1286x724)
+#   1440p-fsr               -- Series S, 1920x1080, scale 0.67 + gamescope linear -> output
 #   turbo                   -- Series S, 1280x720, scale 0.55 (minimum pixel load)
 #   safe                    -- Conservative fallback (RELAY=1, CARD_STEPS=0, INPLACE=0, SHADER_OPT=63)
 #
 # Options:
+#   --fsr[=PRESET]          Enable native PC AMD FSR 3.1.6 (Series S) / 4.1.2 (Series X): quality (default), balanced, performance
+#   --dlss[=PRESET]         Enable native NVIDIA DLSS SR (with FSR fallback): quality (default), balanced, performance
+#   --native                Render at full 1.00 output resolution (disables temporal upscaler presets)
 #   --gpu=MODE              auto (default), nvidia-8gb, nvidia-12gb, nvidia-16gb, amd
 #   --game-dir=PATH         Path to directory containing game_scarlett_master.exe
 #   --runtime=PATH          Runtime directory for pfx/cache/data/logs (default: ./runtime or $VICTORY_RUNTIME_DIR)
 #   --proton=PATH           Proton/Wine directory (must contain files/bin/wine or bin/wine)
 #   --vkd3d=PATH            vkd3d-proton x64 directory (overrides Proton bundled vkd3d)
 #   --console=MODE          series-s (default) or series-x
-#   --gamescope             Enable hardware gamescope upscaling (FSR/NIS/SGSR)
-#   --no-gamescope          Disable gamescope even for balanced/perf720/perf936/sharp/1440p-fsr
-#   --gs-filter=NAME        fsr (default), nis, sgsr, linear, integer, nearest
+#   --gamescope             Enable gamescope wrapper (uses linear scaling by default)
+#   --no-gamescope          Disable gamescope (default)
+#   --gs-filter=NAME        linear (default), fsr, nis, sgsr, integer, nearest
 #   --gs-sharpness=N        0 (sharpest) .. 20 (softest), default 4
-#   --gs-out=WxH            Output resolution for gamescope (default: auto-detected or 2560x1440)
+#   --gs-out=WxH            Output resolution for gamescope (default: auto-detected or 1920x1080)
 #   --gs-rate=HZ            Refresh rate for gamescope (default: auto-detected or 60)
 #   --gs-backend=MODE       auto (default), wayland, headless, sdl
 #   --gs-windowed           Run gamescope borderless (-b) instead of fullscreen (-f)
@@ -75,12 +79,14 @@ PRESET="balanced"
 GPU_PROFILE="${VICTORY_GPU_PROFILE_MODE:-auto}"
 CONSOLE_MODE="${VICTORY_CONSOLE:-series-s}"
 GAME_DIR="${VICTORY_GAME_DIR:-}"
+UPSCALER_MODE=""
+UPSCALER_PRESET="quality"
 LIT=1
 RT_ON=0
 FPS60=0
 DRY_RUN=0
 USE_GAMESCOPE=""
-GS_FILTER="${VICTORY_GS_FILTER:-fsr}"
+GS_FILTER="${VICTORY_GS_FILTER:-linear}"
 GS_SHARPNESS="${VICTORY_GS_SHARPNESS:-4}"
 GS_OUT="${VICTORY_GS_OUT:-auto}"
 GS_RATE="${VICTORY_GS_RATE:-auto}"
@@ -93,6 +99,11 @@ EXTRA_ARGS=()
 for arg in "$@"; do
   case "$arg" in
     fast|perf720|perf936|balanced|sharp|1080p|1440p-fsr|turbo|safe) PRESET="$arg" ;;
+    --fsr) UPSCALER_MODE="fsr"; UPSCALER_PRESET="quality" ;;
+    --fsr=*) UPSCALER_MODE="fsr"; UPSCALER_PRESET="${arg#*=}" ;;
+    --dlss) UPSCALER_MODE="dlss"; UPSCALER_PRESET="quality" ;;
+    --dlss=*) UPSCALER_MODE="dlss"; UPSCALER_PRESET="${arg#*=}" ;;
+    --native) UPSCALER_MODE="native" ;;
     --gpu=*) GPU_PROFILE="${arg#*=}" ;;
     --game-dir=*) GAME_DIR="${arg#*=}" ;;
     --runtime=*) RT="${arg#*=}" ;;
@@ -116,12 +127,20 @@ for arg in "$@"; do
     --fps60) FPS60=1 ;;
     --dry-run) DRY_RUN=1 ;;
     -h|--help)
-      sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) EXTRA_ARGS+=("$arg") ;;
   esac
 done
+
+case "$UPSCALER_PRESET" in
+  quality|balanced|performance) ;;
+  *)
+    echo "Error: invalid upscaler preset '$UPSCALER_PRESET' (expected quality, balanced, or performance)" >&2
+    exit 1
+    ;;
+esac
 
 # Resolve victory.exe (check runtime/bin, cargo target release/diag/gnu)
 EXE="${VICTORY_EXE:-}"
@@ -193,7 +212,7 @@ fi
 
 if [ -z "$USE_GAMESCOPE" ]; then
   case "$PRESET" in
-    balanced|perf720|fast|perf936|sharp|1440p-fsr) USE_GAMESCOPE=1 ;;
+    1440p-fsr) USE_GAMESCOPE=1 ;;
     *) USE_GAMESCOPE=0 ;;
   esac
 fi
@@ -313,6 +332,9 @@ case "$GPU_PROFILE" in
     export __GL_SHADER_DISK_CACHE=1
     export __GL_SHADER_DISK_CACHE_SIZE=4294967296
     export __GL_SHADER_DISK_CACHE_PATH="$RT/cache/nvidia"
+    if [ "$UPSCALER_MODE" = "dlss" ]; then
+      export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;nvapi64,nvofapi64=n"
+    fi
     ;;
   amd)
     if [ "$PRESET" != "safe" ]; then
@@ -326,6 +348,23 @@ wpath() {
   local p="$1"
   printf 'Z:%s\n' "${p//\//\\}"
 }
+
+find_upscaler_dir() {
+  local dll="$1"
+  shift
+  for cand in "$@"; do
+    if [ -n "$cand" ] && [ -f "$cand/$dll" ]; then
+      readlink -f "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+FFX_DIR="$(find_upscaler_dir amd_fidelityfx_upscaler_dx12.dll \
+  "$RT/bin/ffx" "$RT/bin" "$BASE/ffx" "$WORKSPACE_ROOT/mutant-runtime/bin/ffx" || true)"
+DLSS_DIR="$(find_upscaler_dir nvngx_dlss.dll \
+  "$RT/bin/dlss" "$RT/bin" "$BASE/dlss" "$WORKSPACE_ROOT/mutant-runtime/bin/dlss" || true)"
 
 if [ "$DRY_RUN" = 0 ]; then
   if [ ! -f "$WINEPREFIX/system.reg" ]; then
@@ -351,6 +390,20 @@ if [ "$DRY_RUN" = 0 ]; then
     dst="$S32/${pair##*:}"
     [ -f "$src" ] && { cmp -s "$src" "$dst" 2>/dev/null || cp -f "$src" "$dst"; }
   done
+  if [ "$UPSCALER_MODE" = "dlss" ] && [[ "$GPU_PROFILE" == nvidia-* ]]; then
+    NVAPI_SRC="$PROTON/lib/wine/nvapi/x86_64-windows"
+    for dll in nvapi64.dll nvofapi64.dll; do
+      [ -f "$NVAPI_SRC/$dll" ] && { cmp -s "$NVAPI_SRC/$dll" "$S32/$dll" 2>/dev/null || cp -f "$NVAPI_SRC/$dll" "$S32/$dll"; }
+    done
+    for nv_dir in /usr/lib64/nvidia/wine /usr/lib/nvidia/wine; do
+      if [ -f "$nv_dir/_nvngx.dll" ]; then
+        for dll in _nvngx.dll nvngx.dll nvngx_update.exe; do
+          [ -f "$nv_dir/$dll" ] && { cmp -s "$nv_dir/$dll" "$S32/$dll" 2>/dev/null || cp -f "$nv_dir/$dll" "$S32/$dll"; }
+        done
+        break
+      fi
+    done
+  fi
 fi
 
 export VICTORY_CACHE_DIR="$(wpath "$RT/cache")"
@@ -361,14 +414,14 @@ d() { export "$1=${!1-$2}"; }
 
 # Core Linux + Wine correctness defaults
 d VICTORY_THIN 0
-d VICTORY_UPSCALER 6
 d VICTORY_LAND_ECHO 0
 d VICTORY_SHOW_AFTER 1
 d VICTORY_PIPELINE_BOOK 1
 d VICTORY_AMBIENT_SETTLE 250,3
-d VICTORY_AMBIENT_SPECULAR 0
-d VICTORY_AMBIENT_FLOOR 0.22
-d VICTORY_AMBIENT_AIR 0.8
+d VICTORY_AMBIENT_SPECULAR 1
+d VICTORY_AMBIENT_FLOOR 0.14
+d VICTORY_AMBIENT_AIR 1.5
+d VICTORY_AMBIENT_MOST 4.0
 d VICTORY_XMA_REFILL 1
 d VICTORY_WAIT_RESIDENT 0
 d VICTORY_TEXBACK_ASYNC 1
@@ -386,28 +439,24 @@ else
   fi
 fi
 
-# Per-GPU memory and dynamic heap defaults
+# Per-GPU memory and dynamic heap defaults (no destructive mip drops)
 case "$GPU_PROFILE" in
   nvidia-8gb)
     if [ "$PRESET" = "safe" ]; then
       d VICTORY_CARD_BUFFERS_MIN_MB 1
-      d VICTORY_CARD_BUFFERS_MB 1024
-      d VICTORY_TEXTURE_MIP_DROP 0
     else
-      if [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ]; then
-        d VICTORY_CARD_BUFFERS_MIN_KB 256
-      fi
-      d VICTORY_CARD_BUFFERS_MB 1024
-      d VICTORY_TEXTURE_MIP_DROP 1
-      d VICTORY_TEXTURE_MIP_DROP_MIN_SIZE 2048
+      [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 256
     fi
+    d VICTORY_CARD_BUFFERS_MB 1024
     d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1024
     d VICTORY_MEMORY_CARD_MB 1024
     d VICTORY_TEXTURE_ROOM_PERCENT 92
     d VICTORY_TEXTURE_STAGE_MB 192
+    d VICTORY_TEXTURE_MIP_DROP 0
+    d VICTORY_LEVELS_ON_DEMAND 1
     d VICTORY_DYNAMIC_SLOTS 393216
     d VICTORY_MAX_PRELUDES 32
-    d VICTORY_SPLIT_LDS_OPT 1
+    d VICTORY_SPLIT_LDS_OPT 0
     ;;
   nvidia-12gb)
     [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 256
@@ -417,9 +466,10 @@ case "$GPU_PROFILE" in
     d VICTORY_TEXTURE_ROOM_PERCENT 94
     d VICTORY_TEXTURE_STAGE_MB 256
     d VICTORY_TEXTURE_MIP_DROP 0
+    d VICTORY_LEVELS_ON_DEMAND 1
     d VICTORY_DYNAMIC_SLOTS 393216
     d VICTORY_MAX_PRELUDES 32
-    d VICTORY_SPLIT_LDS_OPT 1
+    d VICTORY_SPLIT_LDS_OPT 0
     ;;
   nvidia-16gb)
     [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 256
@@ -431,7 +481,7 @@ case "$GPU_PROFILE" in
     d VICTORY_TEXTURE_MIP_DROP 0
     d VICTORY_DYNAMIC_SLOTS 393216
     d VICTORY_MAX_PRELUDES 32
-    d VICTORY_SPLIT_LDS_OPT 1
+    d VICTORY_SPLIT_LDS_OPT 0
     ;;
   amd)
     [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 256
@@ -441,19 +491,14 @@ case "$GPU_PROFILE" in
       d VICTORY_MEMORY_CARD_MB 1024
       d VICTORY_TEXTURE_ROOM_PERCENT 92
       d VICTORY_TEXTURE_STAGE_MB 192
-      if [ "$PRESET" = "safe" ]; then
-        d VICTORY_TEXTURE_MIP_DROP 0
-      else
-        d VICTORY_TEXTURE_MIP_DROP 1
-        d VICTORY_TEXTURE_MIP_DROP_MIN_SIZE 2048
-      fi
+      d VICTORY_LEVELS_ON_DEMAND 1
     else
       d VICTORY_CARD_BUFFERS_MB 2048
       d VICTORY_MEMORY_CARD_MB 2048
       d VICTORY_TEXTURE_ROOM_PERCENT 94
       d VICTORY_TEXTURE_STAGE_MB 384
-      d VICTORY_TEXTURE_MIP_DROP 0
     fi
+    d VICTORY_TEXTURE_MIP_DROP 0
     d VICTORY_DYNAMIC_SLOTS 393216
     d VICTORY_MAX_PRELUDES 32
     d VICTORY_SPLIT_LDS_OPT 0
@@ -485,9 +530,9 @@ d VICTORY_D3D12_DRED faults
 
 # Resolution and scale per profile
 case "$PRESET" in
-  balanced)
-    d VICTORY_OUTPUT 1280x720
-    d VICTORY_RENDER_SCALE 0.80
+  balanced|sharp)
+    d VICTORY_OUTPUT 1664x936
+    d VICTORY_RENDER_SCALE 0.67
     ;;
   perf720|fast)
     d VICTORY_OUTPUT 1280x720
@@ -496,10 +541,6 @@ case "$PRESET" in
   perf936)
     d VICTORY_OUTPUT 1664x936
     d VICTORY_RENDER_SCALE 0.60
-    ;;
-  sharp)
-    d VICTORY_OUTPUT 1664x936
-    d VICTORY_RENDER_SCALE 0.67
     ;;
   1080p|1440p-fsr)
     d VICTORY_OUTPUT 1920x1080
@@ -515,7 +556,55 @@ case "$PRESET" in
     ;;
 esac
 
-# Renderer optimization stack (all active profiles vs conservative safe fallback)
+# Native PC temporal upscaler wiring (--fsr / --dlss / --native)
+if [ -n "$FFX_DIR" ] && [ -z "${VICTORY_FIDELITYFX_DIR+x}" ]; then
+  export VICTORY_FIDELITYFX_DIR="$(wpath "$FFX_DIR")"
+fi
+if [ -n "$DLSS_DIR" ] && [ -z "${VICTORY_DLSS_DIR+x}" ]; then
+  export VICTORY_DLSS_DIR="$(wpath "$DLSS_DIR")"
+fi
+
+case "$UPSCALER_MODE" in
+  fsr)
+    [ -n "${VICTORY_FIDELITYFX_DIR:-}" ] || {
+      echo "Error: --fsr requires amd_fidelityfx_upscaler_dx12.dll (checked $RT/bin/ffx and $WORKSPACE_ROOT/mutant-runtime/bin/ffx)." >&2
+      exit 1
+    }
+    unset VICTORY_UPSCALER VICTORY_FFX_SCALE VICTORY_RENDER_SCALE
+    if [ "$CONSOLE_MODE" = "series-x" ]; then
+      unset VICTORY_OUTPUT VICTORY_FSR VICTORY_DLSS VICTORY_DLSS_4K
+      export VICTORY_FSR_4K="$UPSCALER_PRESET"
+    else
+      unset VICTORY_FSR_4K VICTORY_DLSS VICTORY_DLSS_4K
+      export VICTORY_FSR="$UPSCALER_PRESET"
+    fi
+    ;;
+  dlss)
+    if [ -z "${VICTORY_DLSS_DIR:-}" ] && [ -z "${VICTORY_FIDELITYFX_DIR:-}" ]; then
+      echo "Error: --dlss requires nvngx_dlss.dll in $RT/bin/dlss (or VICTORY_FIDELITYFX_DIR fallback)." >&2
+      exit 1
+    fi
+    d VICTORY_DLSS_NO_UPDATE 1
+    unset VICTORY_UPSCALER VICTORY_FFX_SCALE VICTORY_RENDER_SCALE
+    if [ "$CONSOLE_MODE" = "series-x" ]; then
+      unset VICTORY_OUTPUT VICTORY_FSR VICTORY_DLSS VICTORY_FSR_4K
+      export VICTORY_DLSS_4K="$UPSCALER_PRESET"
+    else
+      unset VICTORY_FSR VICTORY_FSR_4K VICTORY_DLSS_4K
+      export VICTORY_DLSS="$UPSCALER_PRESET"
+    fi
+    ;;
+  native)
+    unset VICTORY_FSR VICTORY_DLSS VICTORY_FSR_4K VICTORY_DLSS_4K VICTORY_FFX_SCALE
+    d VICTORY_UPSCALER 6
+    export VICTORY_RENDER_SCALE=1.0
+    ;;
+  *)
+    d VICTORY_UPSCALER 6
+    ;;
+esac
+
+# Renderer optimization stack (visual-first clean defaults; no broken v0.2.0 flags)
 if [ "$PRESET" = "safe" ]; then
   d VICTORY_FETCH_CHECK 1
   d VICTORY_RELAY 1
@@ -536,35 +625,31 @@ if [ "$PRESET" = "safe" ]; then
   d VICTORY_SUBMIT_FRAMES 1
   d VICTORY_MESH_LAUNCH 0
   d VICTORY_MESH_DYN_COUNTS 0
-  d VICTORY_SPLIT_LDS_OPT 0
   d VICTORY_SHADER_OPT 63
 else
-  d VICTORY_FETCH_CHECK 0
+  d VICTORY_FETCH_CHECK 1
   d VICTORY_RELAY 2
   d VICTORY_CARD_STEPS 2
   d VICTORY_PORT_GUARD 1
   d VICTORY_PORT_JOURNAL 1
   d VICTORY_PORT_CONSTANTS 1
-  d VICTORY_PORT_CONSTANTS_ORDER 0
+  d VICTORY_PORT_CONSTANTS_ORDER 1
   d VICTORY_PORT_CBV 1
-  d VICTORY_PORT_DESCRIPTORS 1
-  d VICTORY_PORT_DESCRIPTORS_EVERY 32
-  d VICTORY_PORT_DESCRIPTORS_CHECK 2
+  d VICTORY_PORT_DESCRIPTORS 0
   d VICTORY_TABLE_CONSTANTS 0
-  d VICTORY_TABLE_NAMED_ONLY 1
-  d VICTORY_SLOT_BIAS 1
-  d VICTORY_WC_NO_BACK 1
-  d VICTORY_WC_NO_BACK_MIN_KB 64
-  d VICTORY_COPIES_IN_PLACE 0
+  d VICTORY_TABLE_NAMED_ONLY 0
+  d VICTORY_SLOT_BIAS 0
+  d VICTORY_WC_NO_BACK 0
+  d VICTORY_COPIES_IN_PLACE 1
   d VICTORY_INPLACE 1
   d VICTORY_ASYNC_SUBMIT 1
   d VICTORY_SUBMIT_FRAMES 2
   d VICTORY_MESH_LAUNCH 0
   d VICTORY_MESH_DYN_COUNTS 1
-  d VICTORY_SHADER_OPT 447
+  d VICTORY_SHADER_OPT 63
   d VICTORY_PIPELINE_WAIT_MS 0
-  d VICTORY_MAX_ANISO 4
-  d VICTORY_MIP_BIAS 0.25
+  d VICTORY_MAX_ANISO 16
+  d VICTORY_MIP_BIAS 0
 fi
 
 # Thread budget scaled by physical cores to prevent Wine/Linux oversubscription
@@ -642,8 +727,9 @@ if [ "$USE_GAMESCOPE" = 1 ]; then
       RESOLVED_GS_BACKEND="headless"
     fi
   fi
-  IN_W="${VICTORY_OUTPUT%x*}"
-  IN_H="${VICTORY_OUTPUT#*x}"
+  GS_OUT_EFF="${VICTORY_OUTPUT:-1920x1080}"
+  IN_W="${GS_OUT_EFF%x*}"
+  IN_H="${GS_OUT_EFF#*x}"
   OUT_W="${GS_OUT%x*}"
   OUT_H="${GS_OUT#*x}"
   GS_ARGS=(
@@ -666,7 +752,7 @@ if [ "$USE_GAMESCOPE" = 1 ]; then
       GS_ARGS+=(-F "$GS_FILTER")
       ;;
     *)
-      GS_ARGS+=(-F fsr --sharpness "$GS_SHARPNESS")
+      GS_ARGS+=(-F linear)
       ;;
   esac
   if [ "$RESOLVED_GS_BACKEND" != "headless" ]; then
@@ -684,20 +770,21 @@ fi
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "=== DRY RUN ==="
-  echo "Profile:           $PRESET (console=$CONSOLE_MODE, lit=$LIT, rt=$RT_ON, fps60=$FPS60, gamescope=$USE_GAMESCOPE, gamemode=$USE_GAMEMODE, mangohud=$USE_MANGOHUD)"
+  echo "Profile:           $PRESET (console=$CONSOLE_MODE, upscaler=${UPSCALER_MODE:-stock}, preset=$UPSCALER_PRESET, lit=$LIT, rt=$RT_ON, fps60=$FPS60, gamescope=$USE_GAMESCOPE, gamemode=$USE_GAMEMODE, mangohud=$USE_MANGOHUD)"
   echo "GPU:               $GPU_DESC -> profile=$GPU_PROFILE (VRAM=${DETECTED_VRAM_MB} MiB)"
   echo "CPU:               ${PHYS_CORES} physical cores | topology=${WINE_CPU_TOPOLOGY:-auto} | LAND_THREADS=$VICTORY_LAND_THREADS | PIPE_WORKERS=$VICTORY_PIPELINE_WORKERS | ASYNC_SUB=${VICTORY_ASYNC_SUBMIT:-0} | SUB_FRAMES=${VICTORY_SUBMIT_FRAMES:-1}"
   echo "Proton/Wine:       $PROTON"
   echo "Binary:            $EXE ($(stat -c %s "$EXE") bytes)"
   echo "Title dir:         $GAME_DIR"
+  echo "Upscaler dirs:     FFX=${VICTORY_FIDELITYFX_DIR:-<none>} | DLSS=${VICTORY_DLSS_DIR:-<none>}"
   echo "VKD3D/DXVK:        DISABLE=${VKD3D_DISABLE_EXTENSIONS:-<none>} | VKD3D_CONFIG=${VKD3D_CONFIG:-<default>} | PRESENT=${VKD3D_SWAPCHAIN_PRESENT_MODE:-<default>}"
-  echo "Output / Scale:    $VICTORY_OUTPUT / scale=$VICTORY_RENDER_SCALE (upscaler=$VICTORY_UPSCALER)"
+  echo "Output / Scale:    ${VICTORY_OUTPUT:-auto} / scale=${VICTORY_RENDER_SCALE:-auto} (upscaler=${VICTORY_UPSCALER:-pc}, FSR=${VICTORY_FSR:-${VICTORY_FSR_4K:-off}}, DLSS=${VICTORY_DLSS:-${VICTORY_DLSS_4K:-off}})"
   if [ "$USE_GAMESCOPE" = 1 ]; then
-    echo "Gamescope:         ${VICTORY_OUTPUT} -> ${GS_OUT}@${GS_RATE}Hz | backend=${RESOLVED_GS_BACKEND} (ask=${GS_BACKEND}) | filter=${GS_FILTER} sharpness=${GS_SHARPNESS}"
+    echo "Gamescope:         ${GS_OUT_EFF} -> ${GS_OUT}@${GS_RATE}Hz | backend=${RESOLVED_GS_BACKEND} (ask=${GS_BACKEND}) | filter=${GS_FILTER} sharpness=${GS_SHARPNESS}"
   fi
-  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TARGETS_ROOM=${VICTORY_CARD_ROOM_FOR_TARGETS_MB:-unset}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}% | MIP_DROP=${VICTORY_TEXTURE_MIP_DROP:-0} (min=${VICTORY_TEXTURE_MIP_DROP_MIN_SIZE:-unset}) | DYN_SLOTS=${VICTORY_DYNAMIC_SLOTS:-unset}"
-  echo "Renderer / Opts:   RELAY=$VICTORY_RELAY | CARD_STEPS=$VICTORY_CARD_STEPS | GUARD=$VICTORY_PORT_GUARD | JOURNAL=$VICTORY_PORT_JOURNAL | CONST=$VICTORY_PORT_CONSTANTS (ORDER=${VICTORY_PORT_CONSTANTS_ORDER:-1}) | DESC=${VICTORY_PORT_DESCRIPTORS:-0} | SLOT_BIAS=${VICTORY_SLOT_BIAS:-0} | TABLE_NAMED=${VICTORY_TABLE_NAMED_ONLY:-0} | WC_NO_BACK=${VICTORY_WC_NO_BACK:-0} | SKIP_RT=${VICTORY_SKIP_RT:-0} | FETCH_CHECK=${VICTORY_FETCH_CHECK:-0} | INPLACE=${VICTORY_INPLACE:-0} | SHADER_OPT=${VICTORY_SHADER_OPT:-63}"
-  echo "Visual / Filter:   AMBIENT=${VICTORY_AMBIENT:-off} (SPEC=${VICTORY_AMBIENT_SPECULAR:-0}, FLOOR=${VICTORY_AMBIENT_FLOOR:-0}, AIR=${VICTORY_AMBIENT_AIR:-0}) | ANISO=${VICTORY_MAX_ANISO:-default} | MIP_BIAS=${VICTORY_MIP_BIAS:-0} | LEAVE_OUT=${VICTORY_LEAVE_OUT:-none}"
+  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TARGETS_ROOM=${VICTORY_CARD_ROOM_FOR_TARGETS_MB:-unset}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}% | MIP_DROP=${VICTORY_TEXTURE_MIP_DROP:-0} | LEVELS_ON_DEMAND=${VICTORY_LEVELS_ON_DEMAND:-0} | DYN_SLOTS=${VICTORY_DYNAMIC_SLOTS:-unset}"
+  echo "Renderer / Opts:   RELAY=$VICTORY_RELAY | CARD_STEPS=$VICTORY_CARD_STEPS | GUARD=$VICTORY_PORT_GUARD | JOURNAL=$VICTORY_PORT_JOURNAL | CONST=$VICTORY_PORT_CONSTANTS (ORDER=${VICTORY_PORT_CONSTANTS_ORDER:-1}) | DESC=${VICTORY_PORT_DESCRIPTORS:-0} | SLOT_BIAS=${VICTORY_SLOT_BIAS:-0} | TABLE_NAMED=${VICTORY_TABLE_NAMED_ONLY:-0} | WC_NO_BACK=${VICTORY_WC_NO_BACK:-0} | COPIES_IN_PLACE=${VICTORY_COPIES_IN_PLACE:-1} | SKIP_RT=${VICTORY_SKIP_RT:-0} | FETCH_CHECK=${VICTORY_FETCH_CHECK:-1} | INPLACE=${VICTORY_INPLACE:-0} | SHADER_OPT=${VICTORY_SHADER_OPT:-63} | SPLIT_LDS=${VICTORY_SPLIT_LDS_OPT:-0}"
+  echo "Visual / Filter:   AMBIENT=${VICTORY_AMBIENT:-off} (SPEC=${VICTORY_AMBIENT_SPECULAR:-1}, FLOOR=${VICTORY_AMBIENT_FLOOR:-0}, AIR=${VICTORY_AMBIENT_AIR:-0}, MOST=${VICTORY_AMBIENT_MOST:-4.0}) | ANISO=${VICTORY_MAX_ANISO:-16} | MIP_BIAS=${VICTORY_MIP_BIAS:-0} | LEAVE_OUT=${VICTORY_LEAVE_OUT:-none}"
   echo "Caches / Data:     $RT/cache (texstore=$VICTORY_TEXTURE_STORE) | data=$RT/data"
   echo "Command:           ${FINAL_CMD[*]}"
   exit 0
@@ -710,7 +797,7 @@ if [ -d "$RT/data" ] && [ -n "$(ls -A "$RT/data" 2>/dev/null)" ]; then
 fi
 
 LOG="$RT/logs/run-$(date +%Y%m%d-%H%M%S)-$PRESET.log"
-echo "Launching [profile=$PRESET | gpu=$GPU_PROFILE | output=$VICTORY_OUTPUT | scale=$VICTORY_RENDER_SCALE | gamescope=$USE_GAMESCOPE ($GS_FILTER sharpness=$GS_SHARPNESS)]"
+echo "Launching [profile=$PRESET | gpu=$GPU_PROFILE | upscaler=${UPSCALER_MODE:-stock} | output=${VICTORY_OUTPUT:-auto} | scale=${VICTORY_RENDER_SCALE:-auto} | gamescope=$USE_GAMESCOPE]"
 echo "Log: $LOG"
 
 cd "$(dirname "$EXE")"
