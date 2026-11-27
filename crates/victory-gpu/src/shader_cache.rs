@@ -152,7 +152,7 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
         }
         if victory_shader::emit::slot_bias_on() {
-            bytes.extend_from_slice(b"VICTORY_SLOT_BIAS=2");
+            bytes.extend_from_slice(b"VICTORY_SLOT_BIAS=3");
         }
         bytes.extend_from_slice(b"VICTORY_LDS_STATIC=1");
         if let Some(v) = std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK") {

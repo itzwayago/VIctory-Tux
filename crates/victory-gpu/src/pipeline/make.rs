@@ -59,26 +59,27 @@ fn leave_out_names() -> &'static [Vec<u8>] {
     })
 }
 
-/// Ray-tracing shaders and ray-request feeders skipped when `VICTORY_SKIP_RT=1`
-/// and hardware RT is off (`VICTORY_BVH_BUILDER != 1`), preventing unnecessary
-/// compilation, dispatch, and RT-only host texture/UAV allocations.
+/// Hardware ray-tracing shaders skipped when `VICTORY_SKIP_RT=1` and hardware
+/// RT is off (`VICTORY_BVH_BUILDER != 1`). Excludes screen-space probe/PPR
+/// passes and voxel GI (`RaytraceVBuffer` with `Voxels`) so material UAVs stay
+/// initialized and free of uninitialized NaNs.
 const RT_SKIP_PATTERNS: &[&[u8]] = &[
-    b"CS_ScreenProbes_ActivateRays",
-    b"CS_ScreenProbes_EvaluateRayRequests",
-    b"CS_SortRayTiles",
-    b"CS_Primary_RegisterAllocationRequests",
     b"TraceRays_BVH",
     b"RTShadowTrace",
     b"RTDistantShadowTrace",
     b"RTDistantLODLightShadow",
     b"TraceShadowRays",
     b"RaytraceShadows",
-    b"RaytraceVBuffer",
     b"IrradianceCache_ShadowTrace",
     b"ShadowRaytracing",
     b"CollisionRaytraced",
-    b"PPR_Raytrace",
 ];
+
+fn matches_rt_skip(bytes: &[u8]) -> bool {
+    let has = |pat: &[u8]| bytes.windows(pat.len()).any(|w| w == pat);
+    RT_SKIP_PATTERNS.iter().any(|pat| has(pat))
+        || (has(b"RaytraceVBuffer") && !has(b"Voxels"))
+}
 
 fn skip_rt_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -86,7 +87,7 @@ fn skip_rt_enabled() -> bool {
         let on = std::env::var_os("VICTORY_SKIP_RT").is_some_and(|v| v == "1")
             && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1");
         if on {
-            tracing::info!("VICTORY_SKIP_RT=1: skipping unused ray-tracing compute passes and their allocations");
+            tracing::info!("VICTORY_SKIP_RT=1: skipping unused hardware ray-tracing passes");
         }
         on
     })
@@ -107,13 +108,7 @@ fn left_out_reason(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     {
         return Some("matched VICTORY_LEAVE_OUT_NAMES");
     }
-    if skip_rt_enabled()
-        && shaders.iter().any(|s| {
-            RT_SKIP_PATTERNS
-                .iter()
-                .any(|pat| s.container.windows(pat.len()).any(|w| w == *pat))
-        })
-    {
+    if skip_rt_enabled() && shaders.iter().any(|s| matches_rt_skip(&s.container)) {
         return Some("skipped by VICTORY_SKIP_RT=1");
     }
     None

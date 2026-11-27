@@ -13523,7 +13523,7 @@ impl<'a> Lower<'a> {
                 off = byte;
             }
         }
-        if !typed
+        if (!typed || format.is_some())
             && (index.is_none() || used.is_some_and(|u| u.stride == 1))
             && let Some(bias) = self.slot_bias(src, true)?
         {
