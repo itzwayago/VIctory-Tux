@@ -23,10 +23,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// The encoding of entries ([`encode`]), part of the key. (0x4c00_0004:
+/// The encoding of entries ([`encode`]), part of the key. (0x4c00_0005:
 /// NVIDIA `raw_typed_loads` `raw_views` guard, SDWA 16-bit sext, wave-wide
-/// SCC store EXEC guards, water paired Wave64 FP32 / LDS init hoist.)
-const FORMAT: u32 = 0x4c00_0004;
+/// SCC store EXEC guards + per-lane fallback, water paired Wave64 FP32 / LDS init hoist.)
+const FORMAT: u32 = 0x4c00_0005;
 
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
@@ -124,6 +124,7 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_PAIRS_SPILLED",
             "VICTORY_LDS_INIT_HOIST",
             "VICTORY_GROUP_SYNC_FULL",
+            "VICTORY_LANE_SPLIT",
             "VICTORY_SCC_LOCAL_ANY",
             "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_FLAGS",
