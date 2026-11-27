@@ -167,6 +167,13 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
+/// Opt-in stricter VRAM eviction watermarks (`VICTORY_VRAM_STRICT_EVICT=1`).
+/// Off by default on 8 GB GPUs without mip-drop to avoid texture-pool churn.
+pub(crate) fn vram_strict_evict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_STRICT_EVICT").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
@@ -175,7 +182,7 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    let (low, high, target) = if crate::resource::aggressive_vram_evict() {
+    let (low, high, target) = if vram_strict_evict() {
         (82, 90, 78)
     } else {
         (88, 95, 85)
@@ -4306,9 +4313,12 @@ fn late_line(frames: f64) {
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
             tracing::info!(
-                "fetched pieces checked per frame (VICTORY_FETCH_CHECK): {:.1}, of which {:.2} were not what their flight ended                  with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were found whole when                  fetched again",
+                "fetched pieces checked per frame (VICTORY_FETCH_CHECK): {:.1}, of which {:.2} were not what their flight ended \
+                 with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were skipped from landing \
+                 (VICTORY_FETCH_SKIP_TORN), {:.2} were found whole when fetched again",
                 t[0],
                 t[1],
+                t[3],
                 t[2],
             );
         }
@@ -5632,12 +5642,15 @@ impl Host {
         }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
+        let skip_torn = check.is_some() && torn::skip_torn();
         let mut written = 0;
+        let skipped;
         if land::on() {
             let titles: Vec<(usize, usize)> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
+            let skipped_atomic = std::sync::atomic::AtomicU64::new(0);
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
                 if let Some(check) = &check {
@@ -5648,12 +5661,39 @@ impl Host {
                 }
                 let mut notes = land::Notes::default();
                 let mut merged = 0;
-                for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
-                    let addressed = run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize));
-                    // SAFETY: the mapping of the fetched bytes, `total` of
-                    // them; the copy into it has run, and the next waits
-                    // for this call.
-                    merged += unsafe { run[0].0.land_card(addressed, after, &mut notes) };
+                if skip_torn {
+                    let check = check.as_ref().unwrap();
+                    let range = jobs[j].clone();
+                    let mut kept: Vec<usize> = Vec::with_capacity(range.len());
+                    let mut local_skipped = 0u64;
+                    for i in range {
+                        if check.is_torn(i) {
+                            local_skipped += 1;
+                        } else {
+                            kept.push(i);
+                        }
+                    }
+                    if local_skipped > 0 {
+                        skipped_atomic.fetch_add(local_skipped, Ordering::Relaxed);
+                    }
+                    for run in kept.chunk_by(|&a, &b| std::sync::Arc::ptr_eq(&pieces[a].0, &pieces[b].0)) {
+                        let addressed = run.iter().map(|&i| {
+                            let (_, lo, hi, at) = &pieces[i];
+                            (*lo, *hi, data + *at as usize)
+                        });
+                        // SAFETY: the mapping of the fetched bytes, `total` of
+                        // them; the copy into it has run, and the next waits
+                        // for this call.
+                        merged += unsafe { pieces[run[0]].0.land_card(addressed, after, &mut notes) };
+                    }
+                } else {
+                    for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                        let addressed = run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize));
+                        // SAFETY: the mapping of the fetched bytes, `total` of
+                        // them; the copy into it has run, and the next waits
+                        // for this call.
+                        merged += unsafe { run[0].0.land_card(addressed, after, &mut notes) };
+                    }
                 }
                 notes.flush();
                 put.fetch_add(merged, Ordering::Relaxed);
@@ -5661,12 +5701,18 @@ impl Host {
             });
             land::count(land::stat::JOBS, jobs.len() as u64);
             written = put.into_inner();
+            skipped = skipped_atomic.into_inner();
         } else {
             let mut title = Vec::new();
+            let mut local_skipped = 0u64;
             for (i, (shadow, lo, hi, at)) in pieces.iter().enumerate() {
                 if let Some(check) = &check {
                     // SAFETY: as below.
-                    unsafe { check.look(i, data) };
+                    let torn = unsafe { check.look(i, data) };
+                    if skip_torn && torn {
+                        local_skipped += 1;
+                        continue;
+                    }
                 }
                 // SAFETY: the mapping of the fetched bytes, `total` of them;
                 // the copy into it has run.
@@ -5675,16 +5721,90 @@ impl Host {
                 shadow.walls_merged(gpu.len(), merged);
                 written += merged as u64;
             }
+            skipped = local_skipped;
+        }
+        torn::Check::note_skipped(skipped);
+        // If pieces were skipped as torn and no further flights remain queued
+        // to refetch them via `f.suspects`, re-fetch only those torn slices
+        // immediately while the drawing queue is idle so no write is ever lost.
+        let mut drained_torn = false;
+        if skip_torn && skipped > 0 && line().line.is_empty() {
+            let check = check.as_ref().unwrap();
+            let retry: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = {
+                let mut offset = 0u64;
+                pieces
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| check.is_torn(i))
+                    .map(|(_, (s, lo, hi, _))| {
+                        let at = offset;
+                        offset += (*hi - *lo) as u64;
+                        (s.clone(), *lo, *hi, at)
+                    })
+                    .collect()
+            };
+            if !retry.is_empty()
+                && let Some(queue) = &copy_queue
+            {
+                f.sent += 1;
+                let sent2 = f.sent;
+                // SAFETY: `f.list` finished above, `f.buffer` is at least as
+                // large as `total >= retry_bytes`, and no flight is in flight.
+                let ok = unsafe {
+                    (|| -> windows::core::Result<()> {
+                        allocator.Reset()?;
+                        list.Reset(&allocator, None)?;
+                        for (shadow, lo, hi, at) in &retry {
+                            list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                        }
+                        list.Close()?;
+                        let lists = [Some(list.cast::<ID3D12CommandList>()?)];
+                        queue.ExecuteCommandLists(&lists);
+                        queue.Signal(&fence, sent2)?;
+                        fence.SetEventOnCompletion(sent2, event)?;
+                        WaitForSingleObject(event, INFINITE);
+                        Ok(())
+                    })()
+                };
+                if ok.is_ok() {
+                    let mut notes = land::Notes::default();
+                    let mut title = Vec::new();
+                    for run in retry.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                        if land::on() {
+                            let addressed =
+                                run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize));
+                            written += unsafe { run[0].0.land_card(addressed, after, &mut notes) };
+                        } else {
+                            for (shadow, lo, hi, at) in run {
+                                let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
+                                let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+                                shadow.walls_merged(gpu.len(), merged);
+                                written += merged as u64;
+                            }
+                        }
+                    }
+                    notes.flush();
+                    drained_torn = true;
+                }
+            }
         }
         land::spent(land::stat::CARD, merging);
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
         if let Some(f) = fetch.as_mut() {
-            if let Some(check) = &check {
+            if let Some(check) = &check
+                && !drained_torn
+            {
                 check.done(&mut f.suspects);
             }
             f.had.fetched(
                 ahead,
-                pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
+                pieces
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| {
+                        drained_torn || !(skip_torn && check.as_ref().is_some_and(|c| c.is_torn(i)))
+                    })
+                    .map(|(_, (shadow, lo, hi, _))| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
             );
         }
         // Sends up to `after` are of no use to any later merge.

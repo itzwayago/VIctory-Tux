@@ -1980,15 +1980,6 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
-/// Opt-in strict 8 GB VRAM eviction thresholds (`VICTORY_VRAM_STRICT_EVICT=1`,
-/// off by default: on 8 GB cards without mip-drop, aggressive 78%/88% cutoffs
-/// cause constant eviction/reupload thrash).
-#[cfg(windows)]
-pub(crate) fn aggressive_vram_evict() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_STRICT_EVICT").is_some_and(|v| v == "1"))
-}
-
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -2023,7 +2014,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`VICTORY_TEXTURE_SPILL=0`: local only) so 8 GB cards do not leave
         // faces and clothes black when local budget fills.
         Some([budget, used, shared_budget, shared_used]) => {
-            let effective = if aggressive_vram_evict() && used >= budget / 100 * 88 {
+            let effective = if crate::host::vram_strict_evict() && used >= budget / 100 * 88 {
                 used + crate::shadow::card_room_kept() + targets_room_kept()
             } else {
                 used.saturating_sub(crate::pool::texture_room())
@@ -2081,8 +2072,8 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    // The targets' bytes at their last change of 64 MiB or more, and when
-    // they last grew by that much.
+    // Track when target allocations last grew by 64 MiB so the reserve is
+    // released once the world's targets have settled.
     static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let now = crate::host::now_ms();
     let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
@@ -2439,8 +2430,9 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
+        _ if crate::residency::on() && crate::residency::pressured() => (5_000, u64::MAX),
         Some([budget, used, ..]) if keep => {
-            let effective = if aggressive_vram_evict() && used >= budget / 100 * 88 {
+            let effective = if crate::host::vram_strict_evict() && used >= budget / 100 * 88 {
                 used + crate::shadow::card_room_kept() + targets_room_kept()
             } else {
                 used.saturating_sub(crate::pool::texture_room())

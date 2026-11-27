@@ -154,6 +154,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::slot_bias_on() {
             bytes.extend_from_slice(b"VICTORY_SLOT_BIAS=3");
         }
+        if victory_shader::emit::nan_scrub() {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
+        }
         bytes.extend_from_slice(b"VICTORY_LDS_STATIC=1");
         if let Some(v) = std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK") {
             bytes.extend_from_slice(b"VICTORY_LDS_WRITE_ONLY_OK=");

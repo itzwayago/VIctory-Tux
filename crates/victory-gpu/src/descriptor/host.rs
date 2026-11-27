@@ -139,7 +139,11 @@ impl Made {
     }
 }
 
+/// Unique identity per host heap so dynamic slots never free into a reused heap address.
+static NEXT_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(crate) struct HostHeap {
+    id: u64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -1047,11 +1051,7 @@ struct Waiting {
     /// Bytes of its memory that were mapped when it was last uploaded
     /// without all of it there; 0: not uploaded yet.
     mapped: u64,
-    /// For a slot uploaded whole and looked at again
-    /// ([`TextureQueue::recheck`]): where its memory is (address, bytes),
-    /// the fingerprint it had at the upload, how many looks found it
-    /// unchanged, and the frame of the upload. A fingerprint of 0: none.
-    checked: (u64, u64, u64, u8, u64),
+    checked: TextureRecheck,
     /// When the slot first waited for this (`crate::host::now_ms`), for
     /// `crate::texlate`: kept over writes until it is brought up to date;
     /// and whether it waited for its memory meanwhile.
@@ -1059,6 +1059,19 @@ struct Waiting {
     waited: bool,
     /// When a look last found its memory away (or no more of it): 0 none.
     away: u64,
+}
+
+/// The last whole upload of a texture picked by index. A zero fingerprint
+/// means the slot has no recheck scheduled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextureRecheck {
+    pub(crate) address: u64,
+    pub(crate) bytes: u64,
+    pub(crate) fingerprint: u64,
+    pub(crate) unchanged_looks: u8,
+    pub(crate) uploaded: u64,
+    /// This descriptor has already had an in-place change without a notice.
+    pub(crate) changed_in_place: bool,
 }
 
 /// The queue of title slots whose texture view waits to be brought up to
@@ -1116,9 +1129,12 @@ impl Queued {
     }
 }
 
-/// Slots due of a [`TextureQueue`], of those looked at before and of the
-/// others: the frame each was written in, the slot and its write's number.
-type Due = [Vec<(u64, u32, u64)>; 2];
+/// Slots due of a [`TextureQueue`], grouped by priority:
+/// `[0]` active retries (partially uploaded mips, known in-place-mutating
+/// textures, and unmapped memory probes), `[1]` fresh/remapped uploads, and
+/// `[2]` passive rechecks of already-uploaded textures that must yield to new
+/// textures so streaming backlogs drain faster.
+type Due = [Vec<(u64, u32, u64)>; 3];
 
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
@@ -1146,7 +1162,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: TextureRecheck::default(), since, waited, away });
     }
 
     /// What a slot written again keeps of its wait.
@@ -1191,14 +1207,22 @@ impl TextureQueue {
     fn all_due(&self, frame: u64) -> Due {
         let mut due = Due::default();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+            let bucket = if w.mapped > 0 || w.checked.changed_in_place || (w.looks > 0 && w.checked.fingerprint == 0) {
+                0
+            } else if w.checked.fingerprint != 0 {
+                2
+            } else {
+                1
+            };
+            due[bucket].push((w.written, index, w.write));
         }
         due
     }
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: partitions
-    /// in O(n) so a large backlog sorts only the entries this pass can serve).
-    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+    /// in O(n) so a large backlog sorts only the entries this pass can serve,
+    /// keeping passive rechecks behind unmapped/partly and fresh slots).
+    fn in_order([mut again, mut fresh, mut recheck]: Due, max: usize) -> Vec<(u32, u64)> {
         if max == 0 {
             return Vec::new();
         }
@@ -1211,27 +1235,37 @@ impl TextureQueue {
         again.sort_unstable_by(newest_first);
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
         let take = (max - order.len()).min(fresh.len());
-        if take == 0 {
-            return order;
-        }
-        let new_count = take.div_ceil(2);
-        let old_count = take / 2;
-        if new_count < fresh.len() {
-            fresh.select_nth_unstable_by(new_count, newest_first);
-        }
-        let (newest, rest) = fresh.split_at_mut(new_count);
-        newest.sort_unstable_by(newest_first);
-        let oldest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| a.2.cmp(&b.2);
-        if old_count > 0 {
-            if old_count < rest.len() {
-                rest.select_nth_unstable_by(old_count, oldest_first);
+        if take > 0 {
+            let new_count = take.div_ceil(2);
+            let old_count = take / 2;
+            if new_count < fresh.len() {
+                fresh.select_nth_unstable_by(new_count, newest_first);
             }
-            rest[..old_count].sort_unstable_by(oldest_first);
+            let (newest, rest) = fresh.split_at_mut(new_count);
+            newest.sort_unstable_by(newest_first);
+            let oldest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| a.2.cmp(&b.2);
+            if old_count > 0 {
+                if old_count < rest.len() {
+                    rest.select_nth_unstable_by(old_count, oldest_first);
+                }
+                rest[..old_count].sort_unstable_by(oldest_first);
+            }
+            for i in 0..new_count {
+                order.push((newest[i].1, newest[i].2));
+                if i < old_count {
+                    order.push((rest[i].1, rest[i].2));
+                }
+            }
         }
-        for i in 0..new_count {
-            order.push((newest[i].1, newest[i].2));
-            if i < old_count {
-                order.push((rest[i].1, rest[i].2));
+        let rem = max.saturating_sub(order.len());
+        if rem > 0 && !recheck.is_empty() {
+            if recheck.len() > rem {
+                recheck.select_nth_unstable_by(rem, newest_first);
+                recheck.truncate(rem);
+            }
+            recheck.sort_unstable_by(newest_first);
+            for &(_, index, write) in &recheck {
+                order.push((index, write));
             }
         }
         order
@@ -1306,22 +1340,22 @@ impl TextureQueue {
         }
     }
 
-    /// Slot `index` was uploaded whole from memory `at` (address, bytes)
-    /// with fingerprint `print`: looked at again from frame `due`, for a
-    /// title that fills a texture's memory after it wrote the view (the
-    /// `looks`-th such look; `uploaded` is the upload's frame).
-    #[allow(clippy::too_many_arguments)]
-    fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
+    /// Look at the texture again from frame `due`, unless its descriptor
+    /// was rewritten during the pass.
+    fn recheck(&mut self, index: u32, write: u64, due: u64, checked: TextureRecheck) {
         if let Some(w) = self.reschedule(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
-            w.checked = (at.0, at.1, print, looks, uploaded);
+            w.checked = checked;
         }
     }
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
     /// waiting for such a look.
-    fn checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)
+    fn checked(&self, index: u32, write: u64) -> Option<TextureRecheck> {
+        self.slots
+            .get(&index)
+            .filter(|w| w.write == write && w.checked.fingerprint != 0)
+            .map(|w| w.checked)
     }
 
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
@@ -1333,7 +1367,7 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: TextureRecheck::default(), since, waited, away });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1350,7 +1384,7 @@ impl TextureQueue {
         for w in self.slots.values() {
             if w.mapped > 0 {
                 c[3] += 1;
-            } else if w.looks > 0 {
+            } else if w.looks > 0 && w.checked.fingerprint == 0 {
                 c[2] += 1;
             }
             if w.due <= frame {
@@ -1984,6 +2018,7 @@ impl HostHeap {
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let h = HostHeap {
+            id: NEXT_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2290,7 +2325,7 @@ impl HostHeap {
             .slots
             .iter()
             .filter(|(_, w)| w.due <= frame)
-            .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
+            .map(|(&index, w)| (index, w.mapped > 0 || w.checked.fingerprint != 0))
             .collect()
     }
 
@@ -2313,24 +2348,14 @@ impl HostHeap {
     }
 
     /// Title slot `index` was uploaded whole: see [`TextureQueue::recheck`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn texture_slot_recheck(
-        &self,
-        index: u32,
-        write: u64,
-        due: u64,
-        at: (u64, u64),
-        print: u64,
-        looks: u8,
-        uploaded: u64,
-    ) {
+    pub(crate) fn texture_slot_recheck(&self, index: u32, write: u64, due: u64, checked: TextureRecheck) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        textures.recheck(index, write, due, at, print, looks, uploaded);
+        textures.recheck(index, write, due, checked);
     }
 
     /// See [`TextureQueue::checked`].
-    pub(crate) fn texture_slot_checked(&self, index: u32) -> Option<(u64, u64, u64, u8, u64)> {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+    pub(crate) fn texture_slot_checked(&self, index: u32, write: u64) -> Option<TextureRecheck> {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index, write)
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -2450,7 +2475,7 @@ impl HostHeap {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         // Uploaded before: out of the queue, or in it after an upload (in
         // part, or whole and being looked at again).
-        slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.2 != 0));
+        slots.retain(|slot| textures.slots.get(slot).is_none_or(|w| w.mapped > 0 || w.checked.fingerprint != 0));
         PAGE_WRITES[2].fetch_add(held as u64, Relaxed);
         PAGE_WRITES[3].fetch_add(slots.len() as u64, Relaxed);
         if !due {
@@ -3168,6 +3193,18 @@ impl HostHeap {
     /// never dereferences a freed GPU VA. Set `VICTORY_RELEASE_KEPT=1` to
     /// eagerly retire them on release.
     ///
+    /// Unique identity of this host heap (`NEXT_HEAP_ID`).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Gives back dynamic slots only when `id` matches this heap.
+    pub(crate) fn release_if(&self, id: u64, first: u32, n: u32) {
+        if self.id == id {
+            self.release(first, n);
+        }
+    }
+
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.count) else {
@@ -3988,7 +4025,7 @@ impl HostHeap {
                 w.written,
                 w.looks,
                 w.mapped,
-                w.checked.2 != 0
+                w.checked.fingerprint != 0
             ),
         }
     }
@@ -4874,11 +4911,19 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
+        if unordered && !typed_uav_supported(own) {
+            once!(format = own, "unordered texture view in a format without typed UAV store support");
+            return false;
+        }
         return !typeless;
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
     if view != own && crate::resource::target_format(view) == own {
+        if unordered && !typed_uav_supported(own) {
+            once!(view, own, "unordered texture view in a stand-in format without typed UAV store support");
+            return false;
+        }
         if let Some(format) = format {
             *format = d.Format;
         }
@@ -4894,12 +4939,24 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         once!(view, own, "view format of another family");
         return false;
     }
+    let effective = if !typeless { own } else { view };
+    if unordered && !typed_uav_supported(effective) {
+        once!(view = effective, own, "unordered texture view in a format without typed UAV store support");
+        return false;
+    }
     if let Some(format) = format
         && !typeless
     {
         *format = d.Format;
     }
     true
+}
+
+/// Whether `format` is a non-compressed, UAV-storeable texture format in D3D12
+/// (rejects packed 16-bit formats such as B5G6R5/B5G5R5A1/B4G4R4A4 and block-
+/// compressed BCn formats that cause host device removal on CreateUnorderedAccessView).
+fn typed_uav_supported(format: u32) -> bool {
+    !matches!(format, 70..=86 | 94..=99 | 115)
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -5253,6 +5310,11 @@ fn make_twinned(
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
+                if !*unordered {
+                    // A placed SRV whose address is zero (or unmapped placeholder)
+                    // simply becomes a null SRV; it is not an unmirrored UAV.
+                    return None;
+                }
                 // shortcut: unordered access to a texture the title placed
                 // itself is not mirrored; give it a resource as shader
                 // views of such textures get when a dispatch writes one.
@@ -6652,6 +6714,89 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    #[test]
+    fn a_descriptor_rewrite_clears_periodic_texture_rechecks() {
+        let mut queue = TextureQueue::default();
+        queue.written(1, 1, 1, false);
+        let write = queue.due(1, 1)[0].1;
+        let checked = TextureRecheck {
+            address: 0x10000,
+            bytes: 0x2000,
+            fingerprint: 1,
+            unchanged_looks: 4,
+            uploaded: 1,
+            changed_in_place: true,
+        };
+        queue.recheck(1, write, 401, checked);
+        assert!(queue.due(400, 1).is_empty());
+        assert_eq!(queue.due(401, 1), [(1, write)]);
+        assert_eq!(queue.checked(1, write), Some(checked));
+
+        queue.written(1, 402, 402, false);
+        let new_write = queue.due(402, 1)[0].1;
+        queue.recheck(1, write, 801, checked);
+        assert_eq!(queue.due(402, 1), [(1, new_write)]);
+        assert_eq!(queue.checked(1, new_write), None);
+    }
+
+    #[test]
+    fn passive_rechecks_yield_to_fresh_and_partly_textures() {
+        let mut q = TextureQueue::default();
+        q.written(10, 1, 0, false); // will become passive recheck
+        q.written(11, 2, 0, false); // will become changed_in_place recheck
+        q.written(12, 3, 0, false); // will stay fresh
+        q.written(13, 4, 0, false); // will become partly
+        let write_of = |q: &TextureQueue, idx: u32| q.due(u64::MAX, 16).iter().find(|d| d.0 == idx).unwrap().1;
+        let w10 = write_of(&q, 10);
+        let w11 = write_of(&q, 11);
+        let w13 = write_of(&q, 13);
+        q.recheck(
+            10,
+            w10,
+            5,
+            TextureRecheck {
+                address: 0x10000,
+                bytes: 0x1000,
+                fingerprint: 1,
+                unchanged_looks: 0,
+                uploaded: 1,
+                changed_in_place: false,
+            },
+        );
+        q.recheck(
+            11,
+            w11,
+            5,
+            TextureRecheck {
+                address: 0x20000,
+                bytes: 0x1000,
+                fingerprint: 2,
+                unchanged_looks: 0,
+                uploaded: 2,
+                changed_in_place: true,
+            },
+        );
+        q.partly(13, w13, 5, 4096);
+        let order: Vec<u32> = q.due(5, 16).into_iter().map(|d| d.0).collect();
+        // Tier 0: partly (13) and changed_in_place (11); Tier 1: fresh (12); Tier 2: passive recheck (10).
+        assert_eq!(order, [13, 11, 12, 10]);
+        // Neither passive nor dynamic rechecks inflate the "waiting for memory" count.
+        assert_eq!(q.census(5)[2], 0);
+        assert_eq!(q.census(5)[3], 1);
+    }
+
+    #[test]
+    fn typed_uav_rejects_packed_16bit_and_compressed_formats() {
+        assert!(!typed_uav_supported(71)); // BC1_UNORM
+        assert!(!typed_uav_supported(85)); // B5G6R5_UNORM
+        assert!(!typed_uav_supported(86)); // B5G5R5A1_UNORM
+        assert!(!typed_uav_supported(98)); // BC7_UNORM
+        assert!(!typed_uav_supported(115)); // B4G4R4A4_UNORM
+        assert!(typed_uav_supported(28)); // R8G8B8A8_UNORM
+        assert!(typed_uav_supported(42)); // R32_UINT
+        assert!(typed_uav_supported(26)); // R11G11B10_FLOAT
     }
 
     /// Slots held back for lack of room on the card are not handed out

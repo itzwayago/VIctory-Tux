@@ -74,7 +74,7 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     if !keep {
         return SPARE;
     }
-    let pct = if crate::resource::aggressive_vram_evict() { 78 } else { 85 };
+    let pct = if crate::host::vram_strict_evict() { 78 } else { 85 };
     let ceiling = (u128::from(budget) * pct / 100) as u64;
     let headroom = ceiling.saturating_sub(used);
     let fit = (headroom / 2 / BLOCK) as usize;

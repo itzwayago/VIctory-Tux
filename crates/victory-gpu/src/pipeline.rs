@@ -70,6 +70,10 @@ pub(crate) struct Shader {
     /// A pixel program of the title's decoration bake ([`bakes`]).
     #[cfg(windows)]
     pub(crate) bakes: bool,
+    /// Temporal volumetric haze gather pass (`CS_Gather_Classified*`),
+    /// thinned when `VICTORY_THIN_SCATTER` > 1.
+    #[cfg(windows)]
+    pub(crate) scatter_gather: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -126,6 +130,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 bakes: bakes(bytes),
+                #[cfg(windows)]
+                scatter_gather: stage == "compute"
+                    && bytes
+                        .windows(b"CS_Gather_Classified".len())
+                        .any(|w| w == b"CS_Gather_Classified"),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -447,6 +456,29 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+}
+
+/// Whether `this` is explicitly left out via `VICTORY_LEAVE_OUT` (comma-separated
+/// 16-digit shader hashes, active in both release and diagnostics builds).
+#[cfg(windows)]
+pub(crate) fn is_left_out(this: This) -> bool {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        let list: Vec<String> = std::env::var("VICTORY_LEAVE_OUT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(hashes = ?list, "leaving out pipelines named in VICTORY_LEAVE_OUT");
+        }
+        list
+    });
+    if this.is_null() || hashes.is_empty() {
+        return false;
+    }
+    pipeline(this).shaders.iter().any(|s| hashes.contains(&s.hash))
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.

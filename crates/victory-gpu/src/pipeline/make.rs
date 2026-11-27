@@ -64,6 +64,7 @@ fn leave_out_names() -> &'static [Vec<u8>] {
 /// passes and voxel GI (`RaytraceVBuffer` with `Voxels`) so material UAVs stay
 /// initialized and free of uninitialized NaNs.
 const RT_SKIP_PATTERNS: &[&[u8]] = &[
+    b"CS_GatherRaymarchedLocalLightsClassified",
     b"TraceRays_BVH",
     b"RTShadowTrace",
     b"RTDistantShadowTrace",
@@ -74,6 +75,18 @@ const RT_SKIP_PATTERNS: &[&[u8]] = &[
     b"ShadowRaytracing",
     b"CollisionRaytraced",
 ];
+
+fn skip_water_light_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0")
+            && victory_shader::emit::host_settings()[0] == 32;
+        if on {
+            tracing::info!("VICTORY_WATER_LIGHT=0: skipping wave-wide water tiled-light passes on 32-lane host");
+        }
+        on
+    })
+}
 
 fn matches_rt_skip(bytes: &[u8]) -> bool {
     let has = |pat: &[u8]| bytes.windows(pat.len()).any(|w| w == pat);
@@ -110,6 +123,12 @@ fn left_out_reason(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if skip_rt_enabled() && shaders.iter().any(|s| matches_rt_skip(&s.container)) {
         return Some("skipped by VICTORY_SKIP_RT=1");
+    }
+    const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
+    if skip_water_light_enabled()
+        && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
+    {
+        return Some("skipped by VICTORY_WATER_LIGHT=0");
     }
     None
 }
