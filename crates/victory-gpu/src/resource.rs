@@ -1361,11 +1361,37 @@ struct Hosted {
 /// most of what was found "changed" and uploaded again was other textures'
 /// bytes.
 #[cfg(windows)]
-pub(crate) fn held_only() -> bool {
+pub(crate) fn held_levels_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+pub(crate) fn held_only() -> bool {
+    held_levels_enabled() && !crate::tiles::wanted()
+}
+
+/// Whether a placed texture of `bytes` total footprint uses [`held_only`] /
+/// `base_level` cropping: always when `held_only()` is active, and also for
+/// textures below `crate::tiles::floor()` when `VICTORY_LEVELS_ON_DEMAND=1`.
+#[cfg(windows)]
+pub(crate) fn held_only_for_bytes(bytes: u64) -> bool {
+    held_levels_enabled() && (!crate::tiles::wanted() || bytes < crate::tiles::floor())
+}
+
+/// [`held_only_for_bytes`] for a live resource `this`.
+#[cfg(windows)]
+pub(crate) fn held_only_for(this: This) -> bool {
+    if !held_levels_enabled() {
+        return false;
+    }
+    if !crate::tiles::wanted() {
+        return true;
+    }
+    if this.is_null() {
+        return false;
+    }
+    footprint(&resource(this).desc).is_some_and(|f| f.size < crate::tiles::floor())
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1425,7 +1451,7 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    if first == 0 || !held_only() {
+    if first == 0 || !held_levels_enabled() {
         return placed_bytes(desc);
     }
     type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
@@ -1435,6 +1461,9 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
     KNOWN.with(|known| {
         *known.borrow_mut().entry((*desc, first)).or_insert_with(|| {
             let whole = placed_bytes(desc)?;
+            if !held_only_for_bytes(whole) {
+                return Some(whole);
+            }
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
             let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
@@ -1540,7 +1569,7 @@ fn mip_drop_base_with(desc: &ResourceDesc, drop: u32, min_size: u64) -> u32 {
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
     use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() || !held_only() {
+    if this.is_null() || !held_only_for(this) {
         return;
     }
     let r = resource(this);
@@ -1555,7 +1584,10 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first).max(mip_drop_base(&r.desc)) {
+    if host.tiled.is_some()
+        || host.base == 0
+        || host.base <= base_level(&r.desc, first).max(mip_drop_base(&r.desc))
+    {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1867,7 +1899,12 @@ fn hosted_at(this: This, make: bool) -> Option<(u64, Made)> {
         // pick by index among them.
         let mut base = dropped;
         let mut prefill = None;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if shape_fits
+            && r.host.placed.load(Relaxed)
+            && tiled.is_none()
+            && held_only_for(this)
+            && alias_of(this).is_none()
+        {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2921,8 +2958,10 @@ fn host_texture_as(
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if fills(desc)
+    // in no texel). Reserved tiled textures must bypass the pool so they reach
+    // `CreateReservedResource` below.
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -5242,7 +5281,7 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn a_placed_texture_is_kept_from_the_level_viewed() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        if crate::host::host().is_none() || !held_only() {
+        if crate::host::host().is_none() || !held_levels_enabled() {
             return;
         }
         // 256x256 BC7, nine levels, 4 KiB blocks.

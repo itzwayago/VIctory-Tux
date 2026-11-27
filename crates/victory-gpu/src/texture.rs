@@ -830,7 +830,7 @@ pub(crate) struct Digest(pub(crate) u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
+    let first = if crate::resource::held_only_for(resource) { first } else { 0 };
     if crate::resource::host_written_mark(resource) {
         return;
     }
@@ -854,7 +854,7 @@ pub(crate) fn upload_from_copy(
     copy: &Arc<crate::resource::HostTexture>,
     first: u32,
 ) {
-    let first = if crate::resource::held_only() { first } else { 0 };
+    let first = if copy.tiled.is_none() && crate::resource::held_only_for(resource) { first } else { 0 };
     if crate::resource::host_written_mark(resource) {
         return;
     }

@@ -10523,7 +10523,9 @@ impl Meter {
                 if let Some(line) = crate::texstore::line() {
                     tracing::info!("{line}");
                 }
-                if crate::resource::held_only() {
+                if crate::resource::held_levels_enabled()
+                    && (!crate::tiles::wanted() || crate::resource::HELD[0].load(Ordering::Relaxed) > 0)
+                {
                     let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                     let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
                     tracing::info!(
