@@ -1,15 +1,28 @@
-# VIctory-Tux (Русская документация)
+<div align="center">
 
+# VIctory-Tux
+
+**Оптимизированная под Linux сборка [VIctory](https://github.com/Marvisak/VIctory) (Wine / Proton + vkd3d-proton) — высокий FPS на 8+ ГБ видеокартах NVIDIA и AMD**
+
+[![CI](https://github.com/itzwayago/VIctory-Tux/actions/workflows/ci.yml/badge.svg)](https://github.com/itzwayago/VIctory-Tux/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/itzwayago/VIctory-Tux?include_prereleases&color=blue)](https://github.com/itzwayago/VIctory-Tux/releases)
+[![Stars](https://img.shields.io/github/stars/itzwayago/VIctory-Tux?style=flat)](https://github.com/itzwayago/VIctory-Tux/stargazers)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
-[![Platform: Linux (Wine / Proton + vkd3d-proton)](https://img.shields.io/badge/Platform-Linux%20Wine%2FProton-orange.svg)](docs/LINUX_GUIDE.md)
-[![Tested: RTX 2060 SUPER 8GB](https://img.shields.io/badge/Tested-RTX%202060S%208GB%20%7C%20Linux%207.3-76b900.svg)](#измеренные-результаты-rtx-2060-super-8-гб-linux)
+[![Platform: Linux](https://img.shields.io/badge/Platform-Linux%20Wine%2FProton-orange.svg)](docs/LINUX_GUIDE.md)
 [![English README](https://img.shields.io/badge/Language-English-blue.svg)](README.md)
 
-Настроенная под Linux сборка слоя совместимости [VIctory](https://github.com/Marvisak/VIctory) для запуска проектов уровня Xbox Series через **Wine / Proton + vkd3d-proton**, оптимизированная и проверенная на **видеокартах с 8 ГБ VRAM**, **6-ядерных / 12-поточных процессорах** и актуальных стеках **NVIDIA (`620.x`)** и **AMD (`Mesa RADV`)**.
+[Быстрый старт](#быстрый-старт) · [Бенчмарки](#измеренные-результаты-rtx-2060-super-8-гб-linux) · [Матрица железа](#матрица-поддержки-железа) · [Linux-гайд](docs/LINUX_GUIDE.md) · [Отклонённые флаги](docs/REJECTED.md) · [Авторы](CREDITS.md)
 
-> **Английская версия:** [README.md](README.md)
+</div>
 
 > **Правовое примечание:** **В этом репозитории нет файлов игр, защищённых ресурсов, исполняемого кода игр или ключей.** Для запуска требуется собственный легально полученный дамп. Перед отправкой PR ознакомьтесь с [docs/asset-policy.md](docs/asset-policy.md). Проект не связан с Microsoft и разработчиками/издателями игр и не поддерживается ими.
+
+### Главные цифры (`RTX 2060 SUPER 8 ГБ` · `i5-11400F` · `Linux 7.3.3`)
+
+- **`2.41x` средний FPS:** `6.47 -> 15.61 FPS` (пик до **`21.7 FPS`**) в `936p x0.67 -> 1440p FSR`
+- **`34.7x` плавнее 1% low:** рост с `0.31` до **`10.75 FPS`** (`-83%` среднего времени кадра: `379.0 -> 65.3 мс`)
+- **Без подвисаний на текстурах:** `WAIT_RESIDENT` снижен с `52.2 с` до **`0.0 с`** (`0` циклов вытеснений `no-room`)
+- **Полная стабильность:** `0` `Xid 109`, `0` `DeviceLost`, `0` вылетов за **10.7 минут** непрерывной игры (`7 791 МиБ` плато VRAM)
 
 ---
 
@@ -127,6 +140,32 @@ cd VIctory-Tux
 # Предпросмотр всех переменных окружения и путей без запуска
 ./linux/play.sh balanced --dry-run --game-dir=/путь/к/дампу
 ```
+
+---
+
+## Матрица поддержки железа
+
+`linux/play.sh` автоматически определяет видеокарту (`nvidia-smi` / DRM `sysfs`) и физические ядра процессора:
+
+| Класс видеокарты | Профиль `--gpu` | Рекомендуемый пресет | Основные настройки |
+|---|---|---|---|
+| **NVIDIA 8 ГБ** (`RTX 2060S`, `3060 Ti`, `3070`, `4060`) | `nvidia-8gb` | `balanced --gamescope` | `CARD_BUFFERS=1024M` (от `64K`), `TEX_ROOM=92%`, `SPLIT_LDS_OPT=1`, `nodxr` |
+| **NVIDIA 12 ГБ** (`RTX 3060 12GB`, `4070`, `4070S`) | `nvidia-12gb` | `sharp` или `1440p-fsr` | `CARD_BUFFERS=1536M`, `TEX_ROOM=94%`, `STAGE=256M`, `SPLIT_LDS_OPT=1` |
+| **NVIDIA 16 ГБ+** (`RTX 4080`, `4090`, `5080`, `5090`) | `nvidia-16gb` | `sharp` или `1440p-fsr` | `CARD_BUFFERS=2048M`, `TEX_ROOM=94%`, `STAGE=384M`, `SPLIT_LDS_OPT=1` |
+| **AMD RADV <= 8 ГБ** (`RX 6600`, `7600`) | `amd` | `balanced --gamescope` | `CARD_BUFFERS=1024M`, `TEX_ROOM=92%`, `STAGE=192M`, `SPLIT_LDS_OPT=0` |
+| **AMD RADV 12–24 ГБ** (`RX 6800`, `7800 XT`, `7900 XT/XTX`) | `amd` | `sharp` / `1440p-fsr` (по желанию `--rt`) | `CARD_BUFFERS=2048M`, `TEX_ROOM=94%`, `STAGE=384M`, `SPLIT_LDS_OPT=0` |
+
+## Частые вопросы и диагностика
+
+<details>
+<summary>Решение типовых проблем (чёрные ролики, INPLACE=1, gamescope + gamemode, отправка замеров)</summary>
+
+- **Чёрный экран на видеороликах или ошибки компиляции части шейдеров:** встроенный в Wine `d3dcompiler_47` здесь не подходит. Положите нативную `d3dcompiler_47.dll` в `./runtime/bin/d3dcompiler_47.dll` или установите её через `WINEPREFIX=./runtime/pfx winetricks -q d3dcompiler_47`.
+- **Сообщение ядра `NVRM: intermapRegisterDmaMapping` при `INPLACE=1`:** на драйвере `620.70.06` за 10+ минут появилось одно нефатальное уведомление без влияния на рендер. Если на вашей системе возникают фризы или ошибки DMA, запускайте с `VICTORY_INPLACE=0` или используйте профиль `./linux/play.sh safe`.
+- **`gamemoderun` не подхватывается вместе с `gamescope`:** во многих дистрибутивах у `gamescope` стоит бит `cap_sys_nice=ep`, из-за чего ядро сбрасывает `LD_PRELOAD` до `--`. Скрипт `linux/play.sh` автоматически ставит `gamemoderun` строго **после** `gamescope --`.
+- **Как поделиться замером FPS:** прогоните лог через `./tools/bench_parse.py runtime/logs/victory-*.log` и откройте Issue по шаблону **[Hardware & FPS Benchmark Report](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml)** (без файлов игр и скриншотов).
+
+</details>
 
 ---
 

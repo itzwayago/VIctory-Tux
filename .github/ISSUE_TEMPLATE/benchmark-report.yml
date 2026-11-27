@@ -1,0 +1,69 @@
+name: Hardware & FPS Benchmark Report
+description: Share measured FPS, frame times, and stability telemetry from your Linux setup
+title: "[Benchmark] <GPU / CPU / Distro>"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for sharing benchmark measurements for **VIctory-Tux**!
+        Never attach game files, asset dumps, or screenshots (see `docs/asset-policy.md`).
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU & VRAM
+      description: Model, VRAM size, and detected `--gpu` profile
+      placeholder: e.g. NVIDIA RTX 2060 SUPER 8 GB (nvidia-8gb) / AMD RX 7800 XT 16 GB (amd)
+    validations:
+      required: true
+
+  - type: input
+    id: cpu_ram
+    attributes:
+      label: CPU & System RAM
+      description: Processor model, core/thread count, and RAM capacity
+      placeholder: e.g. Intel Core i5-11400F (6c/12t), 32 GB DDR4
+    validations:
+      required: true
+
+  - type: input
+    id: os_kernel
+    attributes:
+      label: Linux Distro & Kernel
+      placeholder: e.g. Fedora 45 KDE Plasma Wayland, Linux 7.3.3
+    validations:
+      required: true
+
+  - type: input
+    id: driver_stack
+    attributes:
+      label: GPU Driver, Proton & vkd3d-proton
+      placeholder: e.g. NVIDIA 620.70.06 | Proton-CachyOS 11.0 x86_64_v3 | vkd3d-proton 71cae091
+    validations:
+      required: true
+
+  - type: input
+    id: preset
+    attributes:
+      label: Launcher Preset & Flags
+      placeholder: e.g. ./linux/play.sh balanced --gamescope --gs-filter=fsr
+    validations:
+      required: true
+
+  - type: textarea
+    id: bench_output
+    attributes:
+      label: "`tools/bench_parse.py` Summary Output"
+      description: Paste text summary from `./tools/bench_parse.py <logfile>`
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: dmesg_status
+    attributes:
+      label: Kernel `NVRM` / `Xid` / Crash Status
+      placeholder: e.g. 0 Xid, 0 DeviceLost, 0 crashes over 10 min
+    validations:
+      required: true

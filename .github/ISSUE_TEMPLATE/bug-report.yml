@@ -1,0 +1,56 @@
+name: Linux Bug / Compatibility Report
+description: Report a Wine/Proton, vkd3d-proton, GPU driver, or launcher issue on Linux
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please provide exact environment details and logs so the issue can be reproduced cleanly.
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware (GPU, VRAM, CPU, RAM)
+      placeholder: e.g. NVIDIA RTX 3060 12 GB, Ryzen 5 5600, 32 GB RAM
+    validations:
+      required: true
+
+  - type: input
+    id: stack
+    attributes:
+      label: OS, Kernel, Driver, Proton & vkd3d-proton
+      placeholder: e.g. Arch Linux 6.18, NVIDIA 620.x / Mesa 26.x, Proton-CachyOS x86_64_v3
+    validations:
+      required: true
+
+  - type: input
+    id: command
+    attributes:
+      label: Exact Launch Command (`linux/play.sh ...`)
+      placeholder: e.g. ./linux/play.sh balanced --gamescope
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Describe the crash, hang, visual defect, or regression (try `./linux/play.sh safe` and report if it still reproduces).
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Runtime / `dmesg` Log Excerpt
+      description: Paste text errors, backtraces, or `NVRM`/`Xid` lines (never paste full dumps or paths with secrets).
+      render: text
+
+  - type: checkboxes
+    id: policy_confirm
+    attributes:
+      label: Asset Policy Confirmation
+      options:
+        - label: I confirm this report contains NO game files, asset dumps, executable sections, keys, or screenshots (see `docs/asset-policy.md`).
+          required: true
