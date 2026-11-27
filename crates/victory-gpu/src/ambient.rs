@@ -365,7 +365,8 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    p = clamp(p, int2(0, 0), int2(size) - 1);
+    float d = depth.Load(int3(p, 0));
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
@@ -500,8 +501,8 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     if (c.z >= 999.0) return;
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
-    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
-    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 dx = (p.x > 0 && (p.x + 1 >= int(width) || abs(l.z - c.z) < abs(r.z - c.z))) ? c - l : r - c;
+    float3 dy = (p.y > 0 && (p.y + 1 >= int(height) || abs(u.z - c.z) < abs(d.z - c.z))) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
     float3 v = normalize(c);
@@ -604,8 +605,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
-    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
-    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 dx = (p.x > 0 && (p.x + 1 >= int(width) || abs(l.z - c.z) < abs(r.z - c.z))) ? c - l : r - c;
+    float3 dy = (p.y > 0 && (p.y + 1 >= int(height) || abs(u.z - c.z) < abs(d.z - c.z))) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
     // How open it is (as in beloooo's cd9f78ce).
@@ -614,16 +615,22 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
+        float taken = 0.0;
         const int N = 12;
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
+            int2 sp = p + int2(round(o));
+            if (sp.x < 0 || sp.y < 0 || sp.x >= int(width) || sp.y >= int(height)) continue;
+            float3 v = seen(sp, size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            taken += 1.0;
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
+        if (taken > 0.0) {
+            open = saturate(1.0 - strength * 2.0 * sum / taken);
+        }
     }
     float3 found;
     if (constant > 0.0) {
