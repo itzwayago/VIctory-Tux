@@ -752,6 +752,50 @@ fn emit_inner(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let exact = emit_forms(c, native, p, st, io, res);
+    // A branch on a mask operation's SCC is the wave's ([`structure::Structured::wave_scc`])
+    // and needs every lane where it stands. A program none of whose forms gives it that
+    // (either refused outright with `WAVE_WIDE_ELSEWHERE`, or forced back to 64-lane waves on a
+    // 32-lane host) is taken with those branches split per lane instead of being dropped or
+    // failing pipeline creation. `VICTORY_LANE_SPLIT=exact` refuses such a program instead.
+    let wave32_compute =
+        native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    let refused_wide = matches!(
+        &exact,
+        Err(ShaderError::Unsupported { what, .. }) if *what == lower::WAVE_WIDE_ELSEWHERE
+    ) || (wave32_compute && matches!(&exact, Ok((_, Some(64)))));
+    if !refused_wide
+        || st.wave_scc.is_empty()
+        || std::env::var_os("VICTORY_LANE_SPLIT").is_some_and(|v| v == "exact")
+    {
+        return exact.map(|(shader, _)| shader);
+    }
+    let again = structure::with_per_lane(|| {
+        let st = structure::structure(p)?;
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        emit_forms(c, native, p, &st, io, &res)
+    });
+    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        match &again {
+            Ok((_, wave)) => eprintln!(
+                "WAVE64-RETRY branches on a mask's SCC split per lane (inexact): wave {wave:?}"
+            ),
+            Err(e) => eprintln!("WAVE64-RETRY branches on a mask's SCC split per lane: {e}"),
+        }
+    }
+    let keep_exact = again.is_err()
+        || (wave32_compute && matches!(&again, Ok((_, Some(64)))) && exact.is_ok());
+    if keep_exact { exact } else { again }.map(|(shader, _)| shader)
+}
+
+fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let wave32_compute =
@@ -763,7 +807,7 @@ fn emit_inner(
                 if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
                     eprintln!("WAVE64-PAIRED-ONLY translated with paired Wave64");
                 }
-                return Ok(shader);
+                return Ok((shader, Some(32)));
             }
             Ok((_, wave)) => {
                 if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
@@ -798,7 +842,7 @@ fn emit_inner(
                 && (original.is_err() || lower::wave_local(p, st).is_err()))
         && let Ok((shader, Some(32))) = paired(c, native, p)
     {
-        return Ok(shader);
+        return Ok((shader, Some(32)));
     }
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
@@ -851,7 +895,7 @@ fn emit_inner(
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
             }
         }
@@ -875,7 +919,7 @@ fn emit_inner(
                     let again = paired(c, native, p);
                     report("paired Wave64", &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
                 // Before anything approximate, the exact forms that cost group barriers.
@@ -889,7 +933,7 @@ fn emit_inner(
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
@@ -898,7 +942,7 @@ fn emit_inner(
                 if wide_on {
                     let again = wide_form(deep.as_ref().map(|f| &f.0));
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
                 if strict {
@@ -915,7 +959,7 @@ fn emit_inner(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local;
                     }
                 }
             }
@@ -923,7 +967,7 @@ fn emit_inner(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -935,14 +979,14 @@ fn emit_inner(
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
-                            return local.map(|(shader, _)| shader);
+                            return local;
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -957,7 +1001,7 @@ fn emit_inner(
             let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
             let again = wide_form(deep.as_ref().map(|f| &f.0));
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again;
             }
         }
         // Loose-LDS fallback (`VICTORY_WAVE_LDS_LOOSE=0` turns it off): LDS
@@ -970,20 +1014,20 @@ fn emit_inner(
                     let again = loose_lds::with(|| emit_program(c, native, p, st, io, res));
                     report(&format!("loose LDS (APPROXIMATE), {name}"), &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
             }
             let again = loose_lds::with(|| emit_program(c, native, p, st, io, res));
             report("loose LDS (APPROXIMATE)", &again);
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again;
             }
             if local_on && !exact_only {
                 let local = loose_lds::with(|| lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res)));
                 report("loose LDS + local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -1005,7 +1049,6 @@ fn emit_inner(
         }
         other => other,
     };
-    let original = original.map(|(shader, _)| shader);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -1019,7 +1062,7 @@ fn emit_inner(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    emit_program(c, native, &p, &st, &io, &res)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -4092,5 +4135,143 @@ mod barycentric_tests {
             }
             assert_eq!(stores, 2);
         }
+    }
+
+    #[test]
+    fn wave_scc_elsewhere_and_wave64_fall_back_to_per_lane_split() {
+        let make_native = |with_lds: bool| {
+            let mut body = vec![
+                0xBE94_0380u32, // s_mov_b32 s20, 0
+                0x7D88_0000,    // v_cmp_gt_u32 vcc, s0, v0
+                0xBE8C_246A,    // s_and_saveexec_b64 s[12:13], vcc
+            ];
+            let mut branch = vec![
+                0x7D84_0001, // v_cmp_eq_u32 vcc, s1, v0
+                0x8792_7E6A, // s_and_b64 s[18:19], vcc, exec
+                0xBE94_0387, // s_mov_b32 s20, 7 (keeps EXEC skip from being stripped)
+                0xBF84_0002, // s_cbranch_scc0 +2
+                0x7E04_0282, // v_mov_b32 v2, 2
+                0xBF82_0001, // s_branch +1
+                0x7E04_0281, // v_mov_b32 v2, 1
+            ];
+            if with_lds {
+                // Divergent LDS read + non-uniform write keeps original on 64-lane waves.
+                branch.extend_from_slice(&[
+                    0x7E12_0280,             // v_mov_b32 v9, 0
+                    0x36 << 26 | 0x36 << 18, // ds_read_b32 v5, v9
+                    0x05 << 24 | 9,
+                    0x36 << 26 | 0x0D << 18, // ds_write_b32 v9, v2
+                    0x02 << 8 | 9,
+                ]);
+            }
+            branch.extend_from_slice(&[
+                0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+                0xE070_1000,
+                0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+            ]);
+            body.push(0xBF88_0000 | branch.len() as u32); // s_cbranch_execz past branch
+            body.extend_from_slice(&branch);
+            body.extend_from_slice(&[
+                0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+                0x7E06_0214, // v_mov_b32 v3, s20
+                0xE070_1000,
+                0x8002_0301, // buffer_store_dword v3, v1, s[8:11], 0 offen
+            ]);
+            let mut words = vec![
+                0xBE85_0380u32, // s_mov_b32 s5, 0
+                0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+                125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+                0xBF8C_0000, // s_waitcnt 0
+            ];
+            words.extend_from_slice(&body);
+            words.push(S_ENDPGM);
+            crate::NativeProgram {
+                stage: super::HwStage::Cs,
+                wave64: true,
+                vgprs: 16,
+                layout: vec![
+                    crate::RootParam {
+                        root: crate::RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    crate::RootParam {
+                        root: crate::RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![crate::UsedResource {
+                    kind: crate::ResourceType::Uav,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: (5 << 1) | if with_lds { 1 << 15 } else { 0 },
+                    threads: [128, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }
+        };
+
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (1, 0),
+            parts: Vec::new(),
+            input: &[],
+        };
+        let was = super::lower::TEST_HOST_WAVE.replace(Some(32));
+
+        // 1. Direct WAVE_WIDE_ELSEWHERE refusal -> per-lane split succeeds.
+        let native = make_native(false);
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        assert!(crate::ir::without_skips(&p, false).is_none());
+        let st = crate::structure::structure(&p).expect("structure");
+        assert_eq!(st.wave_scc.len(), 1);
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+        let io = crate::io::raise(&p, &native).expect("io");
+        let exact = super::emit_forms(&c, &native, &p, &st, &io, &res);
+        assert!(
+            matches!(&exact, Err(crate::ShaderError::Unsupported { what, .. }) if *what == super::lower::WAVE_WIDE_ELSEWHERE),
+            "expected WAVE_WIDE_ELSEWHERE, got {:?}",
+            exact.err()
+        );
+        super::emit(&c, &native, &p, &st, &io, &res).expect("per-lane split translates");
+
+        // 2. Program whose exact forms fall back to Wave64 (`Some(64)`) -> per-lane split lowers to Wave32.
+        let native_lds = make_native(true);
+        let p_lds = crate::ir::build(&native_lds.code, native_lds.wave64, native_lds.vgprs).expect("IR");
+        let st_lds = crate::structure::structure(&p_lds).expect("structure");
+        assert_eq!(st_lds.wave_scc.len(), 1);
+        let res_lds = crate::resource::track(&p_lds, &native_lds.layout, native_lds.stage, Some(&st_lds)).expect("resources");
+        let io_lds = crate::io::raise(&p_lds, &native_lds).expect("io");
+        let exact_lds = super::emit_forms(&c, &native_lds, &p_lds, &st_lds, &io_lds, &res_lds);
+        assert!(
+            matches!(&exact_lds, Ok((_, Some(64)))),
+            "expected exact forms to remain at Wave64, got {:?}",
+            exact_lds.as_ref().map(|(_, w)| w)
+        );
+        let per_lane_wave = crate::structure::with_per_lane(|| {
+            let st_pl = crate::structure::structure(&p_lds).expect("per-lane structure");
+            assert!(st_pl.wave_scc.is_empty());
+            let res_pl = crate::resource::track(&p_lds, &native_lds.layout, native_lds.stage, Some(&st_pl)).expect("resources");
+            super::emit_forms(&c, &native_lds, &p_lds, &st_pl, &io_lds, &res_pl).map(|(_, w)| w)
+        });
+        assert_eq!(per_lane_wave.expect("per-lane forms"), Some(32));
+        super::emit(&c, &native_lds, &p_lds, &st_lds, &io_lds, &res_lds)
+            .expect("emit falls back from Wave64 to per-lane Wave32");
+
+        super::lower::TEST_HOST_WAVE.set(was);
     }
 }
