@@ -20,6 +20,18 @@ impl FsrPreset {
         match std::env::var(switch) {
             Err(std::env::VarError::NotPresent) => Ok(None),
             Ok(name) if name.trim().is_empty() || name.trim() == "0" => Ok(None),
+            Ok(name) if switch.contains("DLSS") && name.trim() == "1" => {
+                if let Ok(mode) = std::env::var("VICTORY_DLSS_MODE")
+                    && !mode.trim().is_empty()
+                {
+                    return Self::from_name(&mode.trim().to_ascii_lowercase())
+                        .map(Some)
+                        .with_context(|| {
+                            format!("VICTORY_DLSS_MODE={mode}: expected quality, balanced, or performance")
+                        });
+                }
+                Ok(Some(Self::Quality))
+            }
             Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
                 .map(Some)
                 .with_context(|| {

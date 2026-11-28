@@ -333,6 +333,7 @@ case "$GPU_PROFILE" in
     export __GL_SHADER_DISK_CACHE_SIZE=4294967296
     export __GL_SHADER_DISK_CACHE_PATH="$RT/cache/nvidia"
     if [ "$UPSCALER_MODE" = "dlss" ]; then
+      export DXVK_ENABLE_NVAPI="${DXVK_ENABLE_NVAPI:-1}"
       export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;nvapi64,nvofapi64=n"
     fi
     ;;
@@ -365,6 +366,8 @@ FFX_DIR="$(find_upscaler_dir amd_fidelityfx_upscaler_dx12.dll \
   "$RT/bin/ffx" "$RT/bin" "$BASE/ffx" "$WORKSPACE_ROOT/mutant-runtime/bin/ffx" || true)"
 DLSS_DIR="$(find_upscaler_dir nvngx_dlss.dll \
   "$RT/bin/dlss" "$RT/bin" "$BASE/dlss" "$WORKSPACE_ROOT/mutant-runtime/bin/dlss" || true)"
+STREAMLINE_DIR="$(find_upscaler_dir sl.interposer.dll \
+  "${DLSS_DIR:-}" "$RT/bin/dlss" "$RT/bin" "$BASE/dlss" "$WORKSPACE_ROOT/mutant-runtime/bin/dlss" || true)"
 
 if [ "$DRY_RUN" = 0 ]; then
   if [ ! -f "$WINEPREFIX/system.reg" ]; then
@@ -403,6 +406,9 @@ if [ "$DRY_RUN" = 0 ]; then
         break
       fi
     done
+    if ! grep -qi 'NVIDIA Corporation\\\\Global\\\\NGXCore' "$WINEPREFIX/system.reg" 2>/dev/null; then
+      "$PROTON/bin/wine" reg add 'HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore' /v FullPath /t REG_SZ /d 'C:\windows\system32' /f >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
@@ -421,7 +427,8 @@ d VICTORY_AMBIENT_SETTLE 250,3
 d VICTORY_AMBIENT_SPECULAR 1
 d VICTORY_AMBIENT_FLOOR 0.14
 d VICTORY_AMBIENT_AIR 1.5
-d VICTORY_AMBIENT_MOST 4.0
+d VICTORY_AMBIENT_MOST 0
+d VICTORY_TEARING 1
 d VICTORY_XMA_REFILL 1
 d VICTORY_WAIT_RESIDENT 0
 d VICTORY_TEXBACK_ASYNC 1
@@ -449,7 +456,7 @@ case "$GPU_PROFILE" in
     fi
     d VICTORY_CARD_BUFFERS_MB 1024
     d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1024
-    d VICTORY_MEMORY_CARD_MB 1024
+    d VICTORY_MEMORY_CARD_MB 2048
     d VICTORY_TEXTURE_ROOM_PERCENT 92
     d VICTORY_TEXTURE_STAGE_MB 192
     d VICTORY_TEXTURE_MIP_DROP 0
@@ -565,6 +572,9 @@ fi
 if [ -n "$DLSS_DIR" ] && [ -z "${VICTORY_DLSS_DIR+x}" ]; then
   export VICTORY_DLSS_DIR="$(wpath "$DLSS_DIR")"
 fi
+if [ -n "$STREAMLINE_DIR" ] && [ -z "${VICTORY_STREAMLINE_DIR+x}" ]; then
+  export VICTORY_STREAMLINE_DIR="$(wpath "$STREAMLINE_DIR")"
+fi
 
 # Auto-enable PC FSR 3.1.6 (quality) on balanced/sharp/1080p when DLL is present and user did not pin VICTORY_UPSCALER
 if [ -z "$UPSCALER_MODE" ] && [ "$PRESET" != "safe" ] && [ -n "${VICTORY_FIDELITYFX_DIR:-}" ] && [ -z "${VICTORY_UPSCALER+x}" ]; then
@@ -592,11 +602,12 @@ case "$UPSCALER_MODE" in
     fi
     ;;
   dlss)
-    if [ -z "${VICTORY_DLSS_DIR:-}" ] && [ -z "${VICTORY_FIDELITYFX_DIR:-}" ]; then
-      echo "Error: --dlss requires nvngx_dlss.dll in $RT/bin/dlss (or VICTORY_FIDELITYFX_DIR fallback)." >&2
+    if [ -z "${VICTORY_DLSS_DIR:-}" ] && [ -z "${VICTORY_STREAMLINE_DIR:-}" ] && [ -z "${VICTORY_FIDELITYFX_DIR:-}" ]; then
+      echo "Error: --dlss requires sl.interposer.dll/nvngx_dlss.dll in $RT/bin/dlss (or VICTORY_FIDELITYFX_DIR fallback)." >&2
       exit 1
     fi
     d VICTORY_DLSS_NO_UPDATE 1
+    d VICTORY_DLSS_MODE "$UPSCALER_PRESET"
     unset VICTORY_UPSCALER VICTORY_FFX_SCALE VICTORY_RENDER_SCALE
     if [ "$CONSOLE_MODE" = "series-x" ]; then
       unset VICTORY_OUTPUT VICTORY_FSR VICTORY_DLSS VICTORY_FSR_4K
@@ -790,7 +801,7 @@ if [ "$DRY_RUN" = 1 ]; then
   echo "Proton/Wine:       $PROTON"
   echo "Binary:            $EXE ($(stat -c %s "$EXE") bytes)"
   echo "Title dir:         $GAME_DIR"
-  echo "Upscaler dirs:     FFX=${VICTORY_FIDELITYFX_DIR:-<none>} | DLSS=${VICTORY_DLSS_DIR:-<none>}"
+  echo "Upscaler dirs:     FFX=${VICTORY_FIDELITYFX_DIR:-<none>} | DLSS=${VICTORY_DLSS_DIR:-<none>} | STREAMLINE=${VICTORY_STREAMLINE_DIR:-<none>}"
   echo "VKD3D/DXVK:        DISABLE=${VKD3D_DISABLE_EXTENSIONS:-<none>} | VKD3D_CONFIG=${VKD3D_CONFIG:-<default>} | PRESENT=${VKD3D_SWAPCHAIN_PRESENT_MODE:-<default>}"
   echo "Output / Scale:    ${VICTORY_OUTPUT:-auto} / scale=${VICTORY_RENDER_SCALE:-auto} (upscaler=${VICTORY_UPSCALER:-pc}, FSR=${VICTORY_FSR:-${VICTORY_FSR_4K:-off}}, DLSS=${VICTORY_DLSS:-${VICTORY_DLSS_4K:-off}})"
   if [ "$USE_GAMESCOPE" = 1 ]; then

@@ -280,6 +280,7 @@ macro_rules! once {
 
 mod dlss;
 mod resource_states;
+mod streamline;
 
 use resource_states::{Binding, SetupError, with_resource_states};
 
@@ -335,6 +336,19 @@ fn start_dlss(
     if HOST.get().is_some() {
         return Err("FidelityFX provider already initialized".into());
     }
+    let prefer_ngx = std::env::var("VICTORY_DLSS_BACKEND")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("ngx"));
+    if !prefer_ngx && streamline::has_interposer(dir) {
+        match streamline::start(dir, ffx_quality) {
+            Ok(setup) => {
+                tracing::info!(%setup, "FidelityFX: NVIDIA DLSS (Streamline) serves the title's upscaler");
+                return Ok(());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "FidelityFX: Streamline DLSS did not start; trying direct NGX");
+            }
+        }
+    }
     let setup = dlss::start(dir, logs, quality, ffx_quality)?;
     tracing::info!(%setup, "FidelityFX: NVIDIA DLSS serves the title's upscaler");
     Ok(())
@@ -342,11 +356,12 @@ fn start_dlss(
 
 /// Whether the host's FidelityFX, or DLSS, serves the title's.
 pub fn serving() -> bool {
-    HOST.get().is_some() || dlss::active()
+    HOST.get().is_some() || dlss::active() || streamline::active()
 }
 
 /// Releases upscaling resources before the process ends.
 pub fn shut_down() {
+    streamline::shut_down();
     dlss::shut_down();
 }
 
@@ -515,6 +530,9 @@ extern "C" fn ffxCreateContext(
     desc: *mut Header,
     memory: *const c_void,
 ) -> u32 {
+    if streamline::active() {
+        return streamline::create_context(context, desc);
+    }
     if dlss::active() {
         return dlss::create_context(context, desc);
     }
@@ -624,6 +642,9 @@ fn create_on_host(
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    if streamline::active() {
+        return streamline::destroy_context(context);
+    }
     if dlss::active() {
         return dlss::destroy_context(context);
     }
@@ -667,6 +688,9 @@ fn destroy_on_host(host: &Host, context: *mut *mut c_void, memory: *const c_void
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if streamline::active() {
+        return streamline::configure(context, desc);
+    }
     if dlss::active() {
         return dlss::configure(context, desc);
     }
@@ -676,6 +700,9 @@ extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if streamline::active() {
+        return streamline::query(context, desc);
+    }
     if dlss::active() {
         return dlss::query(context, desc);
     }
@@ -729,6 +756,9 @@ fn query_on_host(host: &Host, context: *mut *mut c_void, desc: *mut Header) -> u
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if streamline::active() {
+        return streamline::dispatch(context, desc);
+    }
     if dlss::active() {
         return dlss::dispatch(context, desc);
     }
