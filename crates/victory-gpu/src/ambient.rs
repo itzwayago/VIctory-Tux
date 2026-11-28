@@ -159,8 +159,8 @@ fn specular() -> Option<Specular> {
 }
 
 /// Minimum floor of the slow room mean applied after crease darkening
-/// (`VICTORY_AMBIENT_FLOOR=<fraction>`, default `0.15`; `0` disables) so
-/// cluttered dim rooms do not crush shadows to pure black.
+/// (`VICTORY_AMBIENT_FLOOR=<fraction>`, default `0.22`; `0` disables) so
+/// shaded faces and dim rooms do not crush shadows to pure black.
 fn shadow_floor() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| parse_floor(&std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default()))
@@ -169,25 +169,37 @@ fn shadow_floor() -> f32 {
 fn parse_floor(set: &str) -> f32 {
     let set = set.trim();
     if set.is_empty() {
-        return 0.15;
+        return 0.22;
     }
     set.parse::<f32>()
         .ok()
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .map_or(0.15, |v| v.clamp(0.0, 1.0))
+        .map_or(0.22, |v| v.clamp(0.0, 1.0))
 }
 
 /// Maximum multiple of the estimate kept from the title's own diffuse resolve
-/// (`VICTORY_AMBIENT_MOST=<multiple>`, default `4.0`).
+/// (`VICTORY_AMBIENT_MOST=<multiple>`, default `2.0`).
 fn most_bound() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| {
-        std::env::var("VICTORY_AMBIENT_MOST")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v >= 1.0)
-            .unwrap_or(4.0)
-    })
+    *SET.get_or_init(|| parse_most(&std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default()))
+}
+
+fn parse_most(set: &str) -> f32 {
+    let set = set.trim();
+    if set.is_empty() {
+        return 2.0;
+    }
+    set.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(2.0)
+}
+
+/// Select the original magenta-only probe filter (`VICTORY_AMBIENT_MAGENTA=1`).
+/// When unset, blue probe-memory outliers are also rejected.
+fn magenta_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_MAGENTA").is_some_and(|s| s == "1"))
 }
 
 /// Whether `place` + `gather` are shared across `Role::Resolve` and
@@ -289,39 +301,28 @@ fn settle() -> Option<Settle> {
     })
 }
 
-/// The share of the way the slow mean goes at this frame's keeping
-/// ([`Role::Radiance`]; the other passes do not read it).
-fn follow(role: Role) -> f32 {
-    match settle() {
-        Some(settle) if role == Role::Radiance => 1.0 - (-frame_ms(role) / settle.ms).exp(),
-        _ => 0.04,
+/// Mean interpolation weight and elapsed seconds, sampled once per Radiance
+/// dispatch so `follow` and `dt` stay consistent across clock boundaries.
+fn follow(role: Role) -> (f32, f32) {
+    if role == Role::Radiance
+        && let Some(settle) = settle()
+    {
+        let dt = frame_ms();
+        return (-(-dt / settle.ms).exp_m1(), dt / 1000.0);
     }
+    (0.04, 0.0)
 }
 
-/// Milliseconds since the last keeping ([`Role::Radiance`], once a frame);
-/// the first, and after a pause of over a second, as a frame of 30. Other
-/// roles: the last answer.
-fn frame_ms(role: Role) -> f32 {
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    static DT: AtomicU32 = AtomicU32::new(0x4204_0000); // 33.0
-    if role != Role::Radiance {
-        return f32::from_bits(DT.load(Relaxed));
-    }
-    // (Asked twice in a keeping: the words and the share.)
-    static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Milliseconds since the last keeping (`Role::Radiance`, once a frame);
+/// the first, and after a pause of over a second, as a frame of 30.
+fn frame_ms() -> f32 {
+    static LAST: Mutex<Option<u64>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = crate::host::now_ms();
-    if ASKED.swap(now, Relaxed) == now {
-        return f32::from_bits(DT.load(Relaxed));
+    match last.replace(now).map(|t| now.saturating_sub(t)) {
+        Some(dt @ 0..=1000) => dt.max(1) as f32,
+        _ => 33.0,
     }
-    let last = LAST.swap(now, Relaxed);
-    let dt = match now.saturating_sub(last) {
-        0 => 1.0,
-        dt if last == 0 || dt > 1000 => 33.0,
-        dt => dt as f32,
-    };
-    DT.store(dt.to_bits(), Relaxed);
-    dt
 }
 
 /// Strength and radius of the creases' shade.
@@ -383,7 +384,7 @@ void keep(uint3 at : SV_DispatchThreadID) {
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
-        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+        c = any((asuint(c) & 0x7f800000u) == 0x7f800000u) ? 0.0 : c;
         // Softly compress direct-sun hotspots above luma 1.0 so white surfaces
         // cannot self-bounce into bloom feedback, while keeping dim/normal scenes linear.
         sum += c / (1.0 + max(dot(c, LUMA) - 1.0, 0.0) / 16.0);
@@ -473,7 +474,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
-    if (any(isnan(c)) || any(isinf(c))) {
+    if (any((asuint(c) & 0x7f800000u) == 0x7f800000u)) {
         scattered[at] = 0.0;
         return;
     }
@@ -537,9 +538,9 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         float metal_floor = min(floor_frac * 1.6, 0.45);
         found = max(found, cells[CELLS].rgb * (metal_floor * level * dark_room));
     }
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    was = any((asuint(was) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
     float want = dot(found, LUMA);
     float3 capped = was * min(1.0, want / max(has, 1e-6));
@@ -639,9 +640,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         light[p] = pack(found);
         return;
     }
-    // Between the four points around, those at its own depth first; which
-    // four is dithered a little.
-    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+    // Between the four points around, those at its own depth first; keep the
+    // dither subtle so smooth shading never picks up stipple noise.
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.15;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
@@ -650,7 +651,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        float w = (b.x * b.y + 1e-2) / (0.05 + abs(z - c.z) / c.z);
         uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
@@ -658,9 +659,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = all + 0.85 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    found = clamp(found, 0.35 * all, 2.2 * all);
+    found = lerp(found, cells[CELLS].rgb, 0.35) * level * open;
     float room_luma = dot(cells[CELLS].rgb, LUMA);
     // Indirect diffuse bounce cannot explode far above the room/scene mean on a
     // single sunlit spot; capping local `found` stops sunlit cloth/concrete bloom.
@@ -670,34 +671,31 @@ void raise(uint3 at : SV_DispatchThreadID) {
         found *= local_cap / found_luma;
     }
     float dark_room = saturate(1.0 - room_luma * 1.2);
-    // Keep full floor_frac in dim interiors and a gentler crease-modulated sky
-    // bounce floor outdoors so shaded backs of characters never crush to black.
+    // Lift the shaded floor enough that faces and crevices never crush to pure
+    // black even where screen probes missed.
     if (floor_frac > 0.0) {
-        float outdoor_floor = 0.72 * lerp(0.65, 1.0, open);
-        float floor_scale = lerp(outdoor_floor, 1.0, dark_room);
+        float outdoor_floor = lerp(0.75, 1.0, open);
+        float floor_scale = lerp(outdoor_floor, 1.15, dark_room);
         found = max(found, cells[CELLS].rgb * (floor_frac * level * floor_scale));
     }
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     // Bluer probe-memory garbage left as faint violet above (sky keeps green
     // above 0.4x blue and sunsets keep blue low, so neither is touched).
+#ifndef MAGENTA_ONLY
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+#endif
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
+    // outdoors, not the 16x16 screen-probe blocks of other memory.
     // For `fresh` seconds after the light around jumped (a new room) the
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
-    // Outdoors, foreground shaded backs lose local depth-weighted `found`, so
-    // anchor `top` to a room-scaled sky reference to keep valid sky GI intact
-    // while still capping HDR spikes and immediately clamping dark rooms.
     float settled = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
     float bound = fresh > 0.0 ? lerp(1.0, most, settled) : most;
-    float sky_ref = room_luma * level * lerp(0.45, 1.0, open) * (1.0 - dark_room) * lerp(0.5, 1.0, settled);
-    float ref_luma = max(dot(found, LUMA), sky_ref);
-    float top = max(ref_luma * bound, 1e-6);
+    float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found);
@@ -742,7 +740,8 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let filter = if part == "RAISE" && magenta_only() { "#define MAGENTA_ONLY\n" } else { "" };
+        let code = crate::host::compile(&format!("#define {part}\n{filter}{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -956,7 +955,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    words[8] = follow(role).to_bits();
+    let (weight, seconds) = follow(role);
+    words[8] = weight.to_bits();
     let most = match role {
         Role::Reflect => reflect(),
         _ => most_bound(),
@@ -966,7 +966,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = u32::from(crate::lightprobe::on());
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
-    words[14] = (frame_ms(role) / 1000.0).to_bits();
+    words[14] = seconds.to_bits();
     words[15] = shadow_floor().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -1042,9 +1042,13 @@ mod tests {
         assert_eq!(parse_specular("0"), None);
         assert_eq!(parse_specular("1"), Some(Specular { share: 1.0, sky: 0.0 }));
         assert_eq!(parse_specular("0.8,0.2"), Some(Specular { share: 0.8, sky: 0.2 }));
-        assert_eq!(parse_floor(""), 0.15);
+        assert_eq!(parse_floor(""), 0.22);
         assert_eq!(parse_floor("0"), 0.0);
         assert_eq!(parse_floor("0.22"), 0.22);
+        assert_eq!(parse_most(""), 2.0);
+        assert_eq!(parse_most("0"), 0.0);
+        assert_eq!(parse_most("1.5"), 1.5);
+        assert_eq!(parse_most("nan"), 2.0);
     }
 
     #[test]
