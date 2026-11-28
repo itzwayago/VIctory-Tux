@@ -59,36 +59,34 @@ fn leave_out_names() -> &'static [Vec<u8>] {
     })
 }
 
-/// Hardware ray-tracing shaders skipped when `VICTORY_SKIP_RT=1` and hardware
-/// RT is off (`VICTORY_BVH_BUILDER != 1`). Excludes screen-space probe/PPR
-/// passes and voxel GI (`RaytraceVBuffer` with `Voxels`) so material UAVs stay
-/// initialized and free of uninitialized NaNs.
-const RT_SKIP_PATTERNS: &[&[u8]] = &[
-    b"CS_GatherRaymarchedLocalLightsClassified",
-    b"TraceRays_BVH",
-    b"RTShadowTrace",
-    b"RTDistantShadowTrace",
-    b"RTDistantLODLightShadow",
-    b"TraceShadowRays",
-    b"RaytraceShadows",
-    b"IrradianceCache_ShadowTrace",
-    b"ShadowRaytracing",
-    b"CollisionRaytraced",
-];
+/// Tiled water volume lighting programs on 64-lane titles. Leaving them out
+/// when `VICTORY_WATER_LIGHT=0` on 32-lane hosts cuts GPU frame time cleanly.
+const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
-fn matches_rt_skip(bytes: &[u8]) -> bool {
-    let has = |pat: &[u8]| bytes.windows(pat.len()).any(|w| w == pat);
-    RT_SKIP_PATTERNS.iter().any(|pat| has(pat))
-        || (has(b"RaytraceVBuffer") && !has(b"Voxels"))
+fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "0"))
+        && victory_shader::emit::host_settings()[0] == 32
+        && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
+fn named(shaders: &[Arc<Shader>], pat: &[u8]) -> bool {
+    shaders
+        .iter()
+        .any(|s| s.container.windows(pat.len()).any(|w| w == pat))
+}
+
+/// Hardware ray-tracing resolve skipped when `VICTORY_SKIP_RT=1` and hardware
+/// RT is off (`VICTORY_BVH_BUILDER != 1`). Only `CS_RaytracingResolve` (plus
+/// opt-in `CS_ScreenProbes_ActivateRays` when `VICTORY_ACTIVATE_RAYS=0`) are
+/// omitted so local lights, water/screen-probe passes, and shadow masks stay intact.
 fn skip_rt_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_SKIP_RT").is_some_and(|v| v == "1")
             && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1");
         if on {
-            tracing::info!("VICTORY_SKIP_RT=1: skipping unused hardware ray-tracing passes");
+            tracing::info!("VICTORY_SKIP_RT=1: skipping CS_RaytracingResolve without BVH");
         }
         on
     })
@@ -109,8 +107,19 @@ fn left_out_reason(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     {
         return Some("matched VICTORY_LEAVE_OUT_NAMES");
     }
-    if skip_rt_enabled() && shaders.iter().any(|s| matches_rt_skip(&s.container)) {
+    if water_light_left_out(shaders) {
+        return Some("water tiled light left out (VICTORY_WATER_LIGHT=0)");
+    }
+    if skip_rt_enabled() && named(shaders, b"CS_RaytracingResolve") {
         return Some("skipped by VICTORY_SKIP_RT=1");
+    }
+    static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
+    if *SKIP_ACTIVATE_RAYS.get_or_init(|| {
+        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+    }) && named(shaders, b"CS_ScreenProbes_ActivateRays")
+    {
+        return Some("ray activation left out (VICTORY_ACTIVATE_RAYS=0)");
     }
     None
 }

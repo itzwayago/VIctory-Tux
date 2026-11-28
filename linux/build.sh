@@ -11,6 +11,9 @@
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [ -d "$HOME/.cargo/bin" ]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
 
 PROFILE="release"
 TOOLCHAIN="auto"

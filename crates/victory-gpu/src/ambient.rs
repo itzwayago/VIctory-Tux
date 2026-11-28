@@ -677,6 +677,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float outdoor_floor = lerp(0.75, 1.0, open);
         float floor_scale = lerp(outdoor_floor, 1.15, dark_room);
         found = max(found, cells[CELLS].rgb * (floor_frac * level * floor_scale));
+        // Guarantee a gentle minimum lift in very dark rooms so interiors never crush to pure black silhouettes.
+        found = max(found, float3(0.015, 0.014, 0.013) * level * max(open, 0.35) * dark_room);
     }
     found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);

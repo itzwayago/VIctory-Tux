@@ -39,22 +39,21 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's remaining headroom below
-/// 85 % of its DXGI budget (`78 %` with `VICTORY_VRAM_STRICT_EVICT=1`,
-/// [`crate::host::keep_freed`]), clamped to `SPARE..=SPARE_KEPT` (at most 8
-/// blocks / 512 MiB on `<= 9 GiB` cards), and reclaims excess empty blocks
-/// every tick so unused blocks cannot stay deadlocked in VRAM when
-/// allocations stop or while the pool lock is busy above the line.
+/// 85 % of its DXGI budget ([`crate::host::keep_freed`]), clamped to
+/// `SPARE..=SPARE_KEPT`, and reclaims excess empty blocks immediately so
+/// unused blocks cannot stay deadlocked in VRAM when allocations stop.
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::on() && crate::residency::pressured();
-    let keep = crate::host::keep_freed() && !pressure;
-    let limit = spares(memory, keep);
+    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let prev = SPARES.swap(limit, Ordering::Relaxed);
+    let tight = memory.is_some_and(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 80);
+    if !crate::residency::on() && limit >= prev && !tight {
+        return;
+    }
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        SPARES.store(limit, Ordering::Relaxed);
         pool.reclaim(tick, limit, true);
-    } else if !below_line(memory, keep) {
-        SPARES.store(SPARE, Ordering::Relaxed);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::on() && crate::residency::critical_commit() {
@@ -68,29 +67,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-fn line_percent() -> u64 {
-    if crate::host::vram_strict_evict() { 78 } else { 85 }
-}
-
-fn below_line(memory: Option<[u64; 4]>, keep: bool) -> bool {
-    let line_pct = line_percent();
-    matches!(memory, Some([budget, used, ..]) if keep && budget > 0 && u128::from(used) * 100 < u128::from(budget) * u128::from(line_pct))
-}
-
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    const SMALL_CARD_BUDGET: u64 = 9 << 30;
-    const SMALL_CARD_KEPT: usize = 8;
     let Some([budget, used, ..]) = memory else {
         return SPARE;
     };
-    if !below_line(memory, keep) {
+    if !keep {
         return SPARE;
     }
-    let ceiling = (u128::from(budget) * u128::from(line_percent()) / 100) as u64;
+    let pct = if crate::host::vram_strict_evict() { 78 } else { 85 };
+    let ceiling = (u128::from(budget) * pct / 100) as u64;
     let headroom = ceiling.saturating_sub(used);
     let fit = (headroom / 2 / BLOCK) as usize;
-    let cap = if budget <= SMALL_CARD_BUDGET { SMALL_CARD_KEPT } else { SPARE_KEPT };
-    fit.clamp(SPARE, cap)
+    fit.clamp(SPARE, SPARE_KEPT)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -836,17 +824,6 @@ mod tests {
         assert_eq!(spares(Some([0, 0, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([24 * GIB, 2 * GIB, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
-        // On <= 9 GiB (8 GB) cards, empty spares cap at 8 blocks (512 MiB) even with plenty of headroom.
-        assert_eq!(spares(Some([8 * GIB, 1 * GIB, 0, 0]), true), 8);
-    }
-
-    #[test]
-    fn busy_pool_over_the_line_comes_down_to_spare() {
-        let held = lock(&TEXTURES);
-        SPARES.store(6, Ordering::Relaxed);
-        room(Some([8 * (1 << 30), 7 * (1 << 30), 0, 0]));
-        assert_eq!(SPARES.load(Ordering::Relaxed), SPARE);
-        drop(held);
     }
 
     #[test]

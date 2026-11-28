@@ -38,7 +38,7 @@
 #   --gamemode              Wrap launch inside gamemoderun after gamescope -- (default: on)
 #   --no-gamemode           Disable gamemoderun
 #   --mangohud              Enable MangoHud overlay (--mangoapp with gamescope)
-#   --lit / --no-lit        Enable/disable ambient fill (default: on, VICTORY_AMBIENT=0.75)
+#   --lit / --no-lit        Enable/disable ambient fill (default: on, VICTORY_AMBIENT=0.85)
 #   --rt                    Enable title ray tracing (sets VICTORY_RT_MISS=0, VICTORY_SKIP_RT=0; experimental on NVIDIA)
 #   --fps60                 Raise frame interval cap to 60 FPS (VICTORY_FRAME_INTERVAL_MS=16.667)
 #   --dry-run               Print resolved paths and environment without launching
@@ -260,7 +260,7 @@ fi
 GPU_DESC="unknown"
 DETECTED_VRAM_MB=8192
 if [ "$GPU_PROFILE" = "auto" ]; then
-  if command -v nvidia-smi >/dev/null 2>&1 && nv_info="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1)" && [ -n "$nv_info" ]; then
+  if command -v nvidia-smi >/dev/null 2>&1 && nv_info="$(timeout 3 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1)" && [ -n "$nv_info" ]; then
     GPU_DESC="${nv_info%%,*}"
     DETECTED_VRAM_MB="$(printf '%s' "${nv_info##*,}" | tr -dc '0-9')"
     [ -n "$DETECTED_VRAM_MB" ] || DETECTED_VRAM_MB=8192
@@ -388,6 +388,8 @@ if [ "$DRY_RUN" = 0 ]; then
     "$VKD3D_SRC_DIR/d3d12.dll:d3d12.dll" \
     "$VKD3D_SRC_DIR/d3d12core.dll:d3d12core.dll" \
     "$PROTON/lib/wine/dxvk/x86_64-windows/dxgi.dll:dxgi.dll" \
+    "$PROTON/lib/wine/dxvk/x86_64-windows/d3d11.dll:d3d11.dll" \
+    "$PROTON/lib/wine/dxvk/x86_64-windows/d3d10core.dll:d3d10core.dll" \
     "$D3DC_SRC:d3dcompiler_47.dll"; do
     src="${pair%%:*}"
     dst="$S32/${pair##*:}"
@@ -425,14 +427,14 @@ d VICTORY_SHOW_AFTER 1
 d VICTORY_PIPELINE_BOOK 1
 d VICTORY_AMBIENT_SETTLE 250,3
 d VICTORY_AMBIENT_SPECULAR 1
-d VICTORY_AMBIENT_FLOOR 0.14
+d VICTORY_AMBIENT_FLOOR 0.22
 d VICTORY_AMBIENT_AIR 1.5
-d VICTORY_AMBIENT_MOST 0
+d VICTORY_AMBIENT_MOST 2.0
 d VICTORY_TEARING 1
 d VICTORY_XMA_REFILL 1
 d VICTORY_WAIT_RESIDENT 0
 d VICTORY_TEXBACK_ASYNC 1
-d VICTORY_LEAVE_OUT 02384a60fda6f2d0
+d VICTORY_LEAVE_OUT 02384a60fda6f2d0,731a39171b568298
 
 if [ "$RT_ON" = 1 ]; then
   d VICTORY_RT_MISS 0
@@ -456,7 +458,7 @@ case "$GPU_PROFILE" in
     fi
     d VICTORY_CARD_BUFFERS_MB 1024
     d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1024
-    d VICTORY_MEMORY_CARD_MB 2048
+    d VICTORY_MEMORY_CARD_MB 1024
     d VICTORY_TEXTURE_ROOM_PERCENT 92
     d VICTORY_TEXTURE_STAGE_MB 192
     d VICTORY_TEXTURE_MIP_DROP 0
@@ -699,14 +701,14 @@ else
   fi
 fi
 
-[ "$LIT" = 1 ] && export VICTORY_AMBIENT="${VICTORY_AMBIENT:-0.75}"
+[ "$LIT" = 1 ] && export VICTORY_AMBIENT="${VICTORY_AMBIENT:-0.85}"
 [ "$FPS60" = 1 ] && export VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}"
 
 # Auto-detect display resolution & refresh rate if gamescope output is "auto"
 detect_display_mode() {
   local mode=""
   if command -v kscreen-doctor >/dev/null 2>&1; then
-    mode="$(kscreen-doctor -o 2>/dev/null | grep -oE '[0-9]{3,4}x[0-9]{3,4}@[0-9]+(\.[0-9]+)?\*' | head -n1 | tr -d '*' || true)"
+    mode="$(timeout 3 kscreen-doctor -o 2>/dev/null | grep -oE '[0-9]{3,4}x[0-9]{3,4}@[0-9]+(\.[0-9]+)?\*' | head -n1 | tr -d '*' || true)"
   fi
   if [ -z "$mode" ] && command -v xrandr >/dev/null 2>&1; then
     mode="$(xrandr --current 2>/dev/null | awk '/\*/{print $1 "@" $2; exit}' | sed 's/[*+]//g' || true)"
@@ -741,9 +743,10 @@ FINAL_CMD=()
 RESOLVED_GS_BACKEND="$GS_BACKEND"
 if [ "$USE_GAMESCOPE" = 1 ]; then
   if [ "$GS_BACKEND" = "auto" ]; then
-    if command -v kscreen-doctor >/dev/null 2>&1 \
-      && kscreen-doctor -o 2>/dev/null | grep -q "connected" \
-      && kscreen-doctor -o 2>/dev/null | grep -q "enabled"; then
+    ks_out="$(timeout 3 kscreen-doctor -o 2>/dev/null || true)"
+    if [ -n "$ks_out" ] \
+      && printf '%s\n' "$ks_out" | grep -q "connected" \
+      && printf '%s\n' "$ks_out" | grep -q "enabled"; then
       RESOLVED_GS_BACKEND="wayland"
     elif [ -n "${DISPLAY:-}" ] && command -v xrandr >/dev/null 2>&1 \
       && xrandr --current 2>/dev/null | grep -q " connected "; then
@@ -807,9 +810,9 @@ if [ "$DRY_RUN" = 1 ]; then
   if [ "$USE_GAMESCOPE" = 1 ]; then
     echo "Gamescope:         ${GS_OUT_EFF} -> ${GS_OUT}@${GS_RATE}Hz | backend=${RESOLVED_GS_BACKEND} (ask=${GS_BACKEND}) | filter=${GS_FILTER} sharpness=${GS_SHARPNESS}"
   fi
-  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TARGETS_ROOM=${VICTORY_CARD_ROOM_FOR_TARGETS_MB:-unset}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}% | MIP_DROP=${VICTORY_TEXTURE_MIP_DROP:-0} | LEVELS_ON_DEMAND=${VICTORY_LEVELS_ON_DEMAND:-0} | DYN_SLOTS=${VICTORY_DYNAMIC_SLOTS:-unset}"
+  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TARGETS_ROOM=${VICTORY_CARD_ROOM_FOR_TARGETS_MB:-unset}MB | MEM_CARD=${VICTORY_MEMORY_CARD_MB:-unset}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}% | MIP_DROP=${VICTORY_TEXTURE_MIP_DROP:-0} | LEVELS_ON_DEMAND=${VICTORY_LEVELS_ON_DEMAND:-0} | DYN_SLOTS=${VICTORY_DYNAMIC_SLOTS:-unset}"
   echo "Renderer / Opts:   RELAY=$VICTORY_RELAY | CARD_STEPS=$VICTORY_CARD_STEPS (LEARN=${VICTORY_CARD_STEPS_LEARN:-0}) | GPU_DETILE=${VICTORY_GPU_DETILE:-0} | GUARD=$VICTORY_PORT_GUARD | JOURNAL=$VICTORY_PORT_JOURNAL | CONST=$VICTORY_PORT_CONSTANTS (ORDER=${VICTORY_PORT_CONSTANTS_ORDER:-1}) | DESC=${VICTORY_PORT_DESCRIPTORS:-0} | SLOT_BIAS=${VICTORY_SLOT_BIAS:-0} | TABLE_NAMED=${VICTORY_TABLE_NAMED_ONLY:-0} | WC_NO_BACK=${VICTORY_WC_NO_BACK:-0} | COPIES_IN_PLACE=${VICTORY_COPIES_IN_PLACE:-1} | SKIP_RT=${VICTORY_SKIP_RT:-0} | FETCH_CHECK=${VICTORY_FETCH_CHECK:-1} | INPLACE=${VICTORY_INPLACE:-0} | SHADER_OPT=${VICTORY_SHADER_OPT:-63} | SPLIT_LDS=${VICTORY_SPLIT_LDS_OPT:-0}"
-  echo "Visual / Filter:   AMBIENT=${VICTORY_AMBIENT:-off} (SPEC=${VICTORY_AMBIENT_SPECULAR:-1}, FLOOR=${VICTORY_AMBIENT_FLOOR:-0}, AIR=${VICTORY_AMBIENT_AIR:-0}, MOST=${VICTORY_AMBIENT_MOST:-4.0}) | ANISO=${VICTORY_MAX_ANISO:-16} | MIP_BIAS=${VICTORY_MIP_BIAS:-0} | LEAVE_OUT=${VICTORY_LEAVE_OUT:-none}"
+  echo "Visual / Filter:   AMBIENT=${VICTORY_AMBIENT:-off} (SPEC=${VICTORY_AMBIENT_SPECULAR:-1}, FLOOR=${VICTORY_AMBIENT_FLOOR:-0}, AIR=${VICTORY_AMBIENT_AIR:-0}, MOST=${VICTORY_AMBIENT_MOST:-4.0}) | ANISO=${VICTORY_MAX_ANISO:-16} | MIP_BIAS=${VICTORY_MIP_BIAS:-0} | TEARING=${VICTORY_TEARING:-0} | LEAVE_OUT=${VICTORY_LEAVE_OUT:-none}"
   echo "Caches / Data:     $RT/cache (texstore=$VICTORY_TEXTURE_STORE) | data=$RT/data"
   echo "Command:           ${FINAL_CMD[*]}"
   exit 0

@@ -762,7 +762,7 @@ fn emit_inner(
         native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
     let refused_wide = matches!(
         &exact,
-        Err(ShaderError::Unsupported { what, .. }) if *what == lower::WAVE_WIDE_ELSEWHERE
+        Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
     ) || (wave32_compute && matches!(&exact, Ok((_, Some(64)))));
     if !refused_wide
         || st.wave_scc.is_empty()
