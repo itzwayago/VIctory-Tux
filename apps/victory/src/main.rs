@@ -166,6 +166,16 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Check NVIDIA Streamline DLSS on this PC without the title.
+    #[cfg(windows)]
+    UpscalerCheck {
+        /// The output size, `<width>x<height>`.
+        #[arg(long, default_value = "1920x1080")]
+        output: String,
+        /// Make the host device and run DLSS on stand-in textures.
+        #[arg(long)]
+        device: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -244,6 +254,17 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::UpscalerCheck { output, device } => {
+            let size = output
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
+                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
+            for line in victory_hle::streamline::check(size, device) {
+                println!("{line}");
+            }
+            Ok(())
+        }
     }
 }
 

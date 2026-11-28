@@ -106,8 +106,8 @@ const PROVIDER_NAME: &CStr = c"NVIDIA DLSS Super Resolution (NGX)";
 const MEMORY_ESTIMATE: u64 = 256 << 20;
 
 // The states DLSS reads its inputs and writes its output in.
-const COMPUTE_READ: u32 = 0x40;
-const UNORDERED_ACCESS: u32 = 0x8;
+pub(super) const COMPUTE_READ: u32 = 0x40;
+pub(super) const UNORDERED_ACCESS: u32 = 0x8;
 
 const DLL: &str = "nvngx_dlss.dll";
 
@@ -1027,9 +1027,9 @@ const UPSCALE_VERSION: u64 = 0x1_000b;
 /// `uint32_t` version (`FFX_UPSCALER_MAKE_VERSION`; 4.1.1 is 0x0100_1001).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct UpscaleVersion {
-    header: Header,
-    version: u32,
+pub(super) struct UpscaleVersion {
+    pub(super) header: Header,
+    pub(super) version: u32,
 }
 
 const _: () = assert!(size_of::<UpscaleVersion>() == 24);
@@ -1039,7 +1039,7 @@ const _: () = assert!(size_of::<UpscaleVersion>() == 24);
 ///
 /// # Safety
 /// `first` is null or the start of a chain of FidelityFX descriptions.
-unsafe fn version_in(first: *const Header) -> Option<UpscaleVersion> {
+pub(super) unsafe fn version_in(first: *const Header) -> Option<UpscaleVersion> {
     let mut at = first;
     // A bound against a chain that loops.
     for _ in 0..32 {
@@ -1071,7 +1071,7 @@ struct Context {
 
 /// Consecutive refused dispatches (resources DLSS cannot read, say) after
 /// which a context goes to the fallback as if NGX had failed.
-const REFUSALS: u32 = 8;
+pub(super) const REFUSALS: u32 = 8;
 
 // SAFETY: the feature is only used under its lock; the title's message
 // callback in `upscale` is a function, callable from any thread; the
@@ -1267,7 +1267,7 @@ pub(super) fn query(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     query_dlss(desc, NGX.get().and_then(|ngx| ngx.ffx_quality))
 }
 
-fn query_dlss(desc: *mut Header, quality: Option<u32>) -> u32 {
+pub(super) fn query_dlss(desc: *mut Header, quality: Option<u32>) -> u32 {
     // SAFETY: the title passes a description; each type has its layout.
     unsafe {
         match (*desc).kind {
@@ -1503,7 +1503,7 @@ fn stop(ctx: &Context, why: &str, device_removed: bool) -> Mode {
 
 /// The state DLSS gets a resource the title declared in `declared` (host
 /// state): as it is when that already allows DLSS's access.
-fn state_for(output: bool, declared: Option<u32>) -> u32 {
+pub(super) fn state_for(output: bool, declared: Option<u32>) -> u32 {
     match (output, declared) {
         (true, _) => UNORDERED_ACCESS,
         (false, Some(state)) if state & COMPUTE_READ != 0 => state,
@@ -1516,7 +1516,7 @@ fn state_for(output: bool, declared: Option<u32>) -> u32 {
 /// itself, the reactive mask (DLSS's bias towards the current colour) if
 /// `reactive`. FidelityFX's transparency and composition mask has no DLSS
 /// input (NGX reserves `TransparencyMask`).
-fn inputs(
+pub(super) fn inputs(
     dispatch: &DispatchUpscale,
     flags: u32,
     reactive: bool,

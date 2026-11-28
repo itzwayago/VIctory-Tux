@@ -39,6 +39,14 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+#[cfg(windows)]
+fn dlss_dir(cfg: &victory_core::Config) -> Option<std::path::PathBuf> {
+    std::env::var_os("VICTORY_STREAMLINE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| cfg.dlss_dir.clone())
+}
+
 /// Selects the host upscaler for a 4K profile: NVIDIA DLSS when `dlss`
 /// (falling back to FSR, then to the stock profile, with the reason
 /// logged), else the AMD FSR provider supported by the host adapter.
@@ -48,7 +56,8 @@ fn host_upscaler(cfg: &victory_core::Config, _preset: fsr_4k::FsrPreset, dlss: b
     use victory_hle::modules::fidelityfx;
     if dlss {
         let logs = cfg.cache_subdir("ngx")?;
-        match fidelityfx::use_dlss(cfg.dlss_dir.as_deref(), &logs, _preset.dlss_quality()) {
+        let dir = dlss_dir(cfg);
+        match fidelityfx::use_dlss(dir.as_deref(), &logs, _preset.dlss_quality()) {
             Ok(()) => {
                 if let Some(dir) = cfg.fidelityfx_dir.as_deref() {
                     match fidelityfx::use_host_dir(dir) {
@@ -95,8 +104,9 @@ fn series_s_upscaler(
     let fsr_dir = cfg.fidelityfx_dir.as_deref();
     if dlss {
         let logs = cfg.cache_subdir("ngx")?;
+        let dir = dlss_dir(cfg);
         match fidelityfx::use_dlss_series_s(
-            cfg.dlss_dir.as_deref(),
+            dir.as_deref(),
             &logs,
             preset.dlss_quality(),
             quality,
