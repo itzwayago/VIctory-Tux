@@ -1,6 +1,6 @@
 # Tested & Rejected Configurations
 
-Every optimization in **VIctory-Tux** is kept only if it passes A/B benchmarking (`tools/bench_parse.py`), visual inspection across outdoor and dense indoor scenes, and zero-error kernel/runtime stability checks (`dmesg` `NVRM/Xid`, `vkd3d_wave64=0`, no torn geometry or broken surfaces). Below are **28 tested changes that were rejected** and disabled or removed in `linux/play.sh` and the runtime.
+Every optimization in **VIctory-Tux** is kept only if it passes A/B benchmarking (`tools/bench_parse.py`), visual inspection across outdoor and dense indoor scenes, and zero-error kernel/runtime stability checks (`dmesg` `NVRM/Xid`, `vkd3d_wave64=0`, no torn geometry or broken surfaces). Below are **31 tested changes that were rejected** and disabled or removed in `linux/play.sh` and the runtime.
 
 | # | Setting / Change | Tested Result | Why Rejected |
 |---|---|---|---|
@@ -27,11 +27,14 @@ Every optimization in **VIctory-Tux** is kept only if it passes A/B benchmarking
 | 21 | `VICTORY_UP_QUEUE=1` | 31+ `intermapRegisterDmaMapping` -> `Xid 109` | Separate upload command queue triggers NVIDIA `620.x` DMA mapping storm and GPU context timeout under `INPLACE=1`. |
 | 22 | `VKD3D_SWAPCHAIN_LATENCY_FRAMES=1` | `behind` thread `28 -> 94 ms/frame` | Tight swapchain latency cap starves the async submission pipeline under Wine/gamescope. |
 | 23 | `VICTORY_LATE_WAIT=3` + `VICTORY_HEAP_ROUND=64` | `-17%` FPS, `behind` thread `95–99 ms` | Extra submission deferral and coarse heap rounding stall CPU-to-GPU pipelining. |
-| 24 | `VICTORY_NAN_SCRUB=1` + 4 billboard `VICTORY_LEAVE_OUT` hashes | Ghost/translucent face artifacts + cold cache rebuilds | Dropping extra billboard passes or scrubbing NaNs broadly alters indoor character shading; kept off by default (`02384a60fda6f2d0` only). |
+| 24 | `VICTORY_NAN_SCRUB=1` + 4 billboard `VICTORY_LEAVE_OUT` hashes + `02384a60fda6f2d0` | Ghost/translucent face artifacts + ocean/banding regressions | Dropping extra billboard passes or `CS_DefragHeap_ComputeRelocations` (`02384a60fda6f2d0`) breaks animations and ocean/sky shading; `VICTORY_LEAVE_OUT` defaults to `731a39171b568298` only. |
 | 25 | `VICTORY_CARD_BUFFERS_MIN_KB=64` (on 8 GB GPUs) | 6x more GPU hash/cmp (`12/51 -> 125/307`), `+220 MB` copies, `128` refused | Too low a threshold floods the card-buffer budget on 8 GB cards; **`256 KiB`** yields `0` refused buffers and minimal GPU compare cost. |
 | 26 | Always-on strict VRAM eviction (`VICTORY_VRAM_STRICT_EVICT=1`) without mip-drop | `41,000–53,500` `no-room` texture re-uploads | Thrashing texture uploads on 8 GB VRAM; made opt-in and replaced by selective `VICTORY_TEXTURE_MIP_DROP=1` (`MIN_SIZE=2048`) + `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024`. |
 | 27 | `VICTORY_AMBIENT_SPECULAR=1` + `VICTORY_PORT_CONSTANTS_ORDER=1` (and `_ALONE=1`) | `-22%` median FPS in dense indoor scenes, 2x copyback wait (`12.3 -> 24.1 ms`) | Inserts ~`1,800` indirect draw clamps/frame on GPU and adds a top-edge tint/band in dense `4k–6k` draw interiors; both set to `0` by default. |
 | 28 | Default `VICTORY_FETCH_CHECK=1` & `storage/settings/settings.xml` | Extra readback overhead / ignored file | `FETCH_CHECK=1` adds unnecessary verification cost on steady frames when `WC_NO_BACK=1` is active (now opt-in for debugging); Series S builds do not read `settings.xml`. |
+| 29 | `VICTORY_PORT_DESCRIPTORS=1` + `VICTORY_TABLE_NAMED_ONLY=1` on NVIDIA Linux | 11,045 missed view records, texture flickering & cutouts | Fallback missed active texture/object view writes on Linux/Wine, causing flashing textures and blocky silhouette cutouts; both kept `0`. |
+| 30 | `VICTORY_WC_NO_BACK=1` on NVIDIA Linux | `18.1 GB` unsynced WC shader writes, 1B+ corrupt indirect mesh groups | Skipping write-back sync broke CPU-read/indirect mesh buffers and LOD geometry; kept `0`. |
+| 31 | `VICTORY_TEXTURE_MIP_DROP=1` on `nvidia-8gb` (v0.5.2) | Blurry low-res textures ("San Andreas" look) & mip mismatch | Unneeded with 64 MiB pool blocks and 1+ GiB free pool room; kept `0` on `nvidia-8gb`. |
 
 ---
 

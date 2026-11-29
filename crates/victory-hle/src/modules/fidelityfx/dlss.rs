@@ -91,9 +91,11 @@ const ENGINE_VERSION: &CStr = c"1.0";
 /// `NVSDK_NGX_LOGGING_LEVEL_ON`: creation and errors, nothing per frame.
 const LOG_LEVEL: u32 = 1;
 
-// Render presets: K is DLSS 4's transformer; L and M are DLSS 4.5's
-// second-generation transformer, L tuned for ultra performance.
+// Render presets: E/F are CNN presets (fast on Turing/Ampere); K is DLSS 4's
+// transformer; L and M are DLSS 4.5's second-generation transformer.
 const PRESET_DEFAULT: u32 = 0;
+const PRESET_E: u32 = 5;
+const PRESET_F: u32 = 6;
 const PRESET_J: u32 = 10;
 const PRESET_K: u32 = 11;
 const PRESET_L: u32 = 12;
@@ -203,13 +205,15 @@ impl Presets {
     }
 
     /// `VICTORY_DLSS_PRESET`'s choice: unset for [`Self::DLSS_4_5`], or one
-    /// model for every mode (J, K, L, M, or `default`: the DLL's own).
+    /// model for every mode (E, F, J, K, L, M, or `default`: the DLL's own).
     fn chosen(name: Option<&str>) -> Option<Self> {
         let Some(name) = name else {
             return Some(Self::DLSS_4_5);
         };
         let preset = match name.trim().to_ascii_lowercase().as_str() {
             "default" => PRESET_DEFAULT,
+            "e" => PRESET_E,
+            "f" => PRESET_F,
             "j" => PRESET_J,
             "k" => PRESET_K,
             "l" => PRESET_L,
@@ -662,11 +666,11 @@ pub(super) fn start(
         GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
         LoadLibraryExW,
     };
-    // VICTORY_DLSS_PRESET: one model for every mode (j, k, l, m, or default
+    // VICTORY_DLSS_PRESET: one model for every mode (e, f, j, k, l, m, or default
     // for the DLL's choice); without it DLSS 4.5's (see `Presets`).
     let preset = std::env::var("VICTORY_DLSS_PRESET").ok();
     let presets = Presets::chosen(preset.as_deref()).ok_or_else(|| {
-        format!("VICTORY_DLSS_PRESET={preset:?}: expected j, k, l, m or default")
+        format!("VICTORY_DLSS_PRESET={preset:?}: expected e, f, j, k, l, m or default")
     })?;
     // VICTORY_DLSS_JITTER_SIGN: see `jitter_sign`.
     let sign = std::env::var("VICTORY_DLSS_JITTER_SIGN").ok();
@@ -1809,6 +1813,8 @@ mod tests {
         let default = Presets::chosen(None).unwrap();
         assert_eq!(default.letters(), "MMML");
         assert_eq!(default.dlaa, PRESET_M);
+        assert_eq!(Presets::chosen(Some(" e ")).unwrap().letters(), "EEEE");
+        assert_eq!(Presets::chosen(Some("f")).unwrap().letters(), "FFFF");
         assert_eq!(Presets::chosen(Some(" k ")).unwrap().letters(), "KKKK");
         assert_eq!(Presets::chosen(Some("default")).unwrap().letters(), "----");
         assert_eq!(Presets::chosen(Some("a")), None);
