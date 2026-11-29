@@ -34,6 +34,18 @@ pub(crate) const MIN_PREFIX: u64 = 32 << 10;
 /// Bytes of levels kept in memory at most (the rest is read from the folder
 /// when asked).
 const KEPT: u64 = 4 << 30;
+/// Cap on in-memory cached blobs when `VICTORY_RESIDENCY=1` reports a <= 32 GiB host.
+const KEPT_LIMITED: u64 = 512 << 20;
+
+fn kept_limit() -> u64 {
+    if crate::residency::pressured() {
+        0
+    } else if crate::residency::limited_host_ram() {
+        KEPT_LIMITED
+    } else {
+        KEPT
+    }
+}
 
 /// A texture's shape: width, height, format, levels.
 pub(crate) type Shape = [u32; 4];
@@ -225,7 +237,7 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
             index.insert(*k, *e);
         }
     }
-    if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
+    if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= kept_limit() {
         store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
         store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, bytes.clone());
     }
@@ -250,7 +262,7 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
         None => {
             let bytes = Arc::new(std::fs::read(store.folder.join(format!("{:032x}.lv", entry.blob))).ok()?);
             STATS[4].fetch_add(1, Relaxed);
-            if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
+            if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= kept_limit() {
                 store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
                 store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.blob, bytes.clone());
             }
@@ -290,5 +302,13 @@ mod tests {
         assert_eq!(k, key);
         assert_eq!((e.blob, e.levels), (entry.blob, entry.levels));
         assert!(parse_line("1 2 3").is_none());
+    }
+
+    #[test]
+    fn limited_ram_cap_is_smaller_than_unrestricted_cap() {
+        const { assert!(KEPT_LIMITED < KEPT) };
+        if !crate::residency::on() {
+            assert_eq!(kept_limit(), KEPT);
+        }
     }
 }

@@ -307,13 +307,25 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
-/// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// At the title's creation of a pipeline: starts it at once only when
+/// [`early_list`] is enabled and an earlier run drew with it.
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if !p.shaders.is_empty() && early_list() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
+}
+
+/// Whether pipelines recorded by earlier runs are started eagerly at creation
+/// (`VICTORY_EARLY_LIST=1`, or `VICTORY_EARLY_ALL=1`), instead of lazily at
+/// their first draw or dispatch. Off by default to avoid multi-GB startup
+/// recompilation spikes and stalls after translator version bumps.
+fn early_list() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_EARLY_LIST").is_some_and(|v| v == "1")
+            || std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")
+    })
 }
 
 /// Whether the frame's budget is one for all threads together: a thread

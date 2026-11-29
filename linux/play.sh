@@ -256,9 +256,15 @@ if [ "$USE_MANGOHUD" = 1 ] && ! command -v mangohud >/dev/null 2>&1; then
   USE_MANGOHUD=0
 fi
 
-# Detect GPU vendor & VRAM automatically
+# Detect GPU vendor, VRAM & NVIDIA BAR1 automatically
 GPU_DESC="unknown"
 DETECTED_VRAM_MB=8192
+DETECTED_BAR1_MB=0
+if command -v nvidia-smi >/dev/null 2>&1; then
+  DETECTED_BAR1_MB="$(timeout 3 nvidia-smi -q -d MEMORY 2>/dev/null | awk '/BAR1 Memory Usage/{f=1} f && /Total/{print $3; exit}' || true)"
+  DETECTED_BAR1_MB="$(printf '%s' "${DETECTED_BAR1_MB:-0}" | tr -dc '0-9')"
+  [ -n "$DETECTED_BAR1_MB" ] || DETECTED_BAR1_MB=0
+fi
 if [ "$GPU_PROFILE" = "auto" ]; then
   if command -v nvidia-smi >/dev/null 2>&1 && nv_info="$(timeout 3 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1)" && [ -n "$nv_info" ]; then
     GPU_DESC="${nv_info%%,*}"
@@ -330,10 +336,14 @@ case "$GPU_PROFILE" in
     export DXVK_CONFIG="${DXVK_CONFIG:-dxgi.hideNvidiaGpu = False}"
     export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains,VK_EXT_descriptor_heap}"
     if [ "$PRESET" != "safe" ]; then
+      NV_VKD3D_BASE="no_staggered_submit,force_static_cbv,memory_allocator_skip_clear"
+      if [ "${DETECTED_BAR1_MB:-0}" -gt 512 ]; then
+        NV_VKD3D_BASE="$NV_VKD3D_BASE,no_upload_hvv"
+      fi
       if [ "$RT_ON" = 1 ]; then
-        export VKD3D_CONFIG="${VKD3D_CONFIG-no_staggered_submit,force_static_cbv,memory_allocator_skip_clear,no_upload_hvv}"
+        export VKD3D_CONFIG="${VKD3D_CONFIG-$NV_VKD3D_BASE}"
       else
-        export VKD3D_CONFIG="${VKD3D_CONFIG-no_staggered_submit,force_static_cbv,memory_allocator_skip_clear,no_upload_hvv,nodxr}"
+        export VKD3D_CONFIG="${VKD3D_CONFIG-$NV_VKD3D_BASE,nodxr}"
       fi
       export VKD3D_SWAPCHAIN_PRESENT_MODE="${VKD3D_SWAPCHAIN_PRESENT_MODE-IMMEDIATE}"
     fi
@@ -448,6 +458,7 @@ d VICTORY_WAIT_RESIDENT 0
 d VICTORY_TEXBACK_ASYNC 1
 d VICTORY_NO_WATCHDOG 1
 d VICTORY_FILL_FREE_PIECES 1
+d VICTORY_RESIDENCY 1
 d VICTORY_DSP_CONVOLVE 1
 d VICTORY_LEAVE_OUT 02384a60fda6f2d0,731a39171b568298
 
@@ -469,9 +480,9 @@ case "$GPU_PROFILE" in
     if [ "$PRESET" = "safe" ]; then
       d VICTORY_CARD_BUFFERS_MIN_MB 1
     else
-      [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 64
+      [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 256
     fi
-    d VICTORY_CARD_BUFFERS_MB 1536
+    d VICTORY_CARD_BUFFERS_MB 1024
     d VICTORY_CARD_ROOM_FOR_TARGETS_MB 768
     d VICTORY_MEMORY_CARD_MB 1024
     d VICTORY_TEXTURE_BLOCK_MB 16
@@ -815,7 +826,7 @@ fi
 if [ "$DRY_RUN" = 1 ]; then
   echo "=== DRY RUN ==="
   echo "Profile:           $PRESET (console=$CONSOLE_MODE, upscaler=${UPSCALER_MODE:-stock}, preset=$UPSCALER_PRESET, lit=$LIT, rt=$RT_ON, fps60=$FPS60, gamescope=$USE_GAMESCOPE, gamemode=$USE_GAMEMODE, mangohud=$USE_MANGOHUD)"
-  echo "GPU:               $GPU_DESC -> profile=$GPU_PROFILE (VRAM=${DETECTED_VRAM_MB} MiB)"
+  echo "GPU:               $GPU_DESC -> profile=$GPU_PROFILE (VRAM=${DETECTED_VRAM_MB} MiB, BAR1=${DETECTED_BAR1_MB:-0} MiB)"
   echo "CPU:               ${PHYS_CORES} physical cores | topology=${WINE_CPU_TOPOLOGY:-auto} | LAND_THREADS=$VICTORY_LAND_THREADS | PIPE_WORKERS=$VICTORY_PIPELINE_WORKERS | ASYNC_SUB=${VICTORY_ASYNC_SUBMIT:-0} | SUB_FRAMES=${VICTORY_SUBMIT_FRAMES:-1}"
   echo "Proton/Wine:       $PROTON (wineserver=$WINESERVER)"
   echo "Binary:            $EXE ($(stat -c %s "$EXE") bytes)"
@@ -826,7 +837,7 @@ if [ "$DRY_RUN" = 1 ]; then
   if [ "$USE_GAMESCOPE" = 1 ]; then
     echo "Gamescope:         ${GS_OUT_EFF} -> ${GS_OUT}@${GS_RATE}Hz | backend=${RESOLVED_GS_BACKEND} (ask=${GS_BACKEND}) | filter=${GS_FILTER} sharpness=${GS_SHARPNESS}"
   fi
-  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TARGETS_ROOM=${VICTORY_CARD_ROOM_FOR_TARGETS_MB:-unset}MB | MEM_CARD=${VICTORY_MEMORY_CARD_MB:-unset}MB | TEX_BLOCK=${VICTORY_TEXTURE_BLOCK_MB:-64}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}% | MIP_DROP=${VICTORY_TEXTURE_MIP_DROP:-0} | LEVELS_ON_DEMAND=${VICTORY_LEVELS_ON_DEMAND:-0} | DYN_SLOTS=${VICTORY_DYNAMIC_SLOTS:-unset}"
+  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TARGETS_ROOM=${VICTORY_CARD_ROOM_FOR_TARGETS_MB:-unset}MB | MEM_CARD=${VICTORY_MEMORY_CARD_MB:-unset}MB | TEX_BLOCK=${VICTORY_TEXTURE_BLOCK_MB:-64}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}% | MIP_DROP=${VICTORY_TEXTURE_MIP_DROP:-0} | LEVELS_ON_DEMAND=${VICTORY_LEVELS_ON_DEMAND:-0} | DYN_SLOTS=${VICTORY_DYNAMIC_SLOTS:-unset} | RESIDENCY=${VICTORY_RESIDENCY:-0}"
   echo "Renderer / Opts:   RELAY=$VICTORY_RELAY | CARD_STEPS=$VICTORY_CARD_STEPS (LEARN=${VICTORY_CARD_STEPS_LEARN:-0}) | GPU_DETILE=${VICTORY_GPU_DETILE:-0} | GUARD=$VICTORY_PORT_GUARD | JOURNAL=$VICTORY_PORT_JOURNAL | CONST=$VICTORY_PORT_CONSTANTS (ORDER=${VICTORY_PORT_CONSTANTS_ORDER:-1}) | DESC=${VICTORY_PORT_DESCRIPTORS:-0} | SLOT_BIAS=${VICTORY_SLOT_BIAS:-0} | TABLE_NAMED=${VICTORY_TABLE_NAMED_ONLY:-0} | WC_NO_BACK=${VICTORY_WC_NO_BACK:-0} | COPIES_IN_PLACE=${VICTORY_COPIES_IN_PLACE:-1} | SKIP_RT=${VICTORY_SKIP_RT:-0} | FETCH_CHECK=${VICTORY_FETCH_CHECK:-1} | INPLACE=${VICTORY_INPLACE:-0} | SHADER_OPT=${VICTORY_SHADER_OPT:-63} | SPLIT_LDS=${VICTORY_SPLIT_LDS_OPT:-0} | FREE_PIECES=${VICTORY_FILL_FREE_PIECES:-1} | WATCHDOG_OFF=${VICTORY_NO_WATCHDOG:-0} | DSP=${VICTORY_DSP_CONVOLVE:-1}"
   echo "Visual / Filter:   AMBIENT=${VICTORY_AMBIENT:-off} (SPEC=${VICTORY_AMBIENT_SPECULAR:-1}, FLOOR=${VICTORY_AMBIENT_FLOOR:-0}, AIR=${VICTORY_AMBIENT_AIR:-0}, MOST=${VICTORY_AMBIENT_MOST:-4.0}) | ANISO=${VICTORY_MAX_ANISO:-16} | MIP_BIAS=${VICTORY_MIP_BIAS:-0} | TEARING=${VICTORY_TEARING:-0} | LEAVE_OUT=${VICTORY_LEAVE_OUT:-none}"
   echo "Caches / Data:     $RT/cache (texstore=$VICTORY_TEXTURE_STORE) | data=$RT/data"

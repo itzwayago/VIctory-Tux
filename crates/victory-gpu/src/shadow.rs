@@ -508,11 +508,12 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     }
 }
 
-/// Cards with at most 8 GiB of local budget (6 and 8 GB cards): every title
-/// buffer of 64 KiB or more gets a copy in video memory, up to [`SMALL_CARD_MAX_MB`].
-/// Keeps hot skinning/compute buffers in VRAM instead of crossing PCIe every draw.
-const SMALL_CARD_MAX_MB: u64 = 1536;
-const SMALL_CARD_MIN_KB: u64 = 64;
+/// Cards with at most 8 GiB of local budget (6 and 8 GB cards): title buffers
+/// above 64 KiB (rounded up to at least 128 KiB) get a copy in video memory,
+/// up to [`SMALL_CARD_MAX_MB`], avoiding per-buffer paired allocations for
+/// thousands of tiny buffers <= 64 KiB.
+const SMALL_CARD_MAX_MB: u64 = 1024;
+const SMALL_CARD_MIN_KB: u64 = 128;
 
 fn small_card(local_vram_budget: Option<u64>) -> bool {
     local_vram_budget.is_some_and(|b| b >> 20 <= 8 * 1024)
@@ -6758,13 +6759,13 @@ mod window_tests {
         const MIB: u64 = 1 << 20;
 
         // Unknown (WARP / query failure) keeps the old baseline; <= 8 GiB cards
-        // raise card buffer budget to 1536 MiB (with 64 KiB min default in
+        // keep card buffer budget at 1024 MiB (with 128 KiB min default in
         // `card_limits`), while >8–12 GiB copy from 1 MiB up to 1 GiB.
         assert_eq!(default_card_limits_mb(None), (16, 512));
         assert!(small_card(Some(5600 * MIB)) && small_card(Some(8 * GIB)));
         assert!(!small_card(None) && !small_card(Some(9 * GIB)));
-        assert_eq!(default_card_limits_mb(Some(5600 * MIB)), (16, 1536));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1536));
+        assert_eq!(default_card_limits_mb(Some(5600 * MIB)), (16, 1024));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1024));
         assert_eq!(default_card_limits_mb(Some(11 * GIB)), (1, 1024));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (1, 1024));
 
