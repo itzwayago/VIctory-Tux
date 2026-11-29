@@ -254,7 +254,27 @@ pub fn fingerprint() -> String {
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
+    // Include host NVIDIA driver build when present (DXGI reports vkd3d's own version under Wine).
+    let build = host_driver_build();
+    if !build.is_empty() {
+        h.update(&build);
+    }
     h.finalize().to_hex()[..16].to_owned()
+}
+
+/// The host kernel driver's own build string when running on NVIDIA Linux
+/// under Wine/Proton (or native Linux); empty on Windows or other vendors.
+fn host_driver_build() -> Vec<u8> {
+    ["Z:\\proc\\driver\\nvidia\\version", "/proc/driver/nvidia/version"]
+        .iter()
+        .find_map(|path| std::fs::read(path).ok())
+        .map(|bytes| first_line(&bytes).to_vec())
+        .unwrap_or_default()
+}
+
+fn first_line(bytes: &[u8]) -> &[u8] {
+    let line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+    line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -467,6 +487,28 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_build_is_read_where_there_is_one() {
+        let build = super::host_driver_build();
+        if std::path::Path::new("Z:\\proc\\driver\\nvidia\\version").exists()
+            || std::path::Path::new("/proc/driver/nvidia/version").exists()
+        {
+            assert!(build.starts_with(b"NVRM version"));
+        }
+    }
+
+    #[test]
+    fn driver_build_is_the_first_line() {
+        let v = b"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.196.07  Release Build\nGCC version: 16\n";
+        assert_eq!(super::first_line(v), &v[..v.iter().position(|&b| b == b'\n').unwrap()]);
+        assert_eq!(super::first_line(b"a\r\nb"), b"a");
+        assert_eq!(super::first_line(b""), b"");
+        assert_ne!(
+            super::first_line(b"NVRM version: x 580.196.07"),
+            super::first_line(b"NVRM version: x 620.73.04")
+        );
+    }
 
     #[test]
     fn failed_open_retries_before_later_records() {

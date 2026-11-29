@@ -196,10 +196,25 @@ fn parse_most(set: &str) -> f32 {
 }
 
 /// Select the original magenta-only probe filter (`VICTORY_AMBIENT_MAGENTA=1`).
-/// When unset, blue probe-memory outliers are also rejected.
+/// When unset, [`ambient_filter`] controls magenta, neon green, and blue outlier rejection.
 fn magenta_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_MAGENTA").is_some_and(|s| s == "1"))
+}
+
+/// Probe colours taken as uninitialized garbage (`VICTORY_AMBIENT_FILTER`):
+/// `0` none, `1` magenta and neon green, `2` (default) electric blue too.
+/// Filtering neon-green/blue probe outliers prevents tinted foliage.
+fn ambient_filter() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_FILTER").unwrap_or_default();
+        let v = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0).unwrap_or(2.0);
+        if v > 0.0 {
+            tracing::info!(filter = v, "probe colours taken as garbage (VICTORY_AMBIENT_FILTER)");
+        }
+        v
+    })
 }
 
 /// Whether `place` + `gather` are shared across `Role::Resolve` and
@@ -680,14 +695,29 @@ void raise(uint3 at : SV_DispatchThreadID) {
         // Guarantee a gentle minimum lift in very dark rooms so interiors never crush to pure black silhouettes.
         found = max(found, float3(0.015, 0.014, 0.013) * level * max(open, 0.35) * dark_room);
     }
-    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
+    bool3 bad_f = (asuint(found) & 0x7f800000u) == 0x7f800000u;
+    found = float3(
+        bad_f.x ? 0.0 : max(found.x, 0.0),
+        bad_f.y ? 0.0 : max(found.y, 0.0),
+        bad_f.z ? 0.0 : max(found.z, 0.0)
+    );
     float3 was = unpack(light[p]);
+    bool3 bad_w = (asuint(was) & 0x7f800000u) == 0x7f800000u;
+    was = float3(
+        bad_w.x ? 0.0 : max(was.x, 0.0),
+        bad_w.y ? 0.0 : max(was.y, 0.0),
+        bad_w.z ? 0.0 : max(was.z, 0.0)
+    );
+#ifdef PROBE_FILTER
     // Magenta (green far below red and blue) is what the probes' memory held, not light.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // Neon green probe-memory garbage (keeps natural foliage green intact).
+    if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
     // Bluer probe-memory garbage left as faint violet above (sky keeps green
     // above 0.4x blue and sunsets keep blue low, so neither is touched).
 #ifndef MAGENTA_ONLY
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+#endif
 #endif
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
@@ -741,8 +771,18 @@ unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let filter_level = ambient_filter();
+    let mag_only = magenta_only();
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let filter = if part == "RAISE" && magenta_only() { "#define MAGENTA_ONLY\n" } else { "" };
+        let mut filter = String::new();
+        if part == "RAISE" {
+            if filter_level >= 0.5 {
+                filter.push_str("#define PROBE_FILTER\n");
+            }
+            if mag_only || filter_level < 1.5 {
+                filter.push_str("#define MAGENTA_ONLY\n");
+            }
+        }
         let code = crate::host::compile(&format!("#define {part}\n{filter}{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {

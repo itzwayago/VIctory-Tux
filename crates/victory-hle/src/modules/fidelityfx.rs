@@ -51,6 +51,7 @@ const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
 const GET_RENDER_RESOLUTION: u64 = 0x1_0003;
+const GET_JITTER_PHASE_COUNT: u64 = 0x1_0004;
 const GET_UPSCALE_RATIO: u64 = 0x1_0002;
 const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
 const FSR3_VERSION: &str = "3.1.6";
@@ -166,6 +167,15 @@ struct RenderResolution {
     quality: u32,
     width: *mut u32,
     height: *mut u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GetJitterPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    out_phase_count: *mut i32,
 }
 
 #[repr(C)]
@@ -746,6 +756,18 @@ fn query_on_host(host: &Host, context: *mut *mut c_void, desc: *mut Header) -> u
     }
     // SAFETY: as above.
     let code = unsafe { (host.query)(context, desc) };
+    if code == OK && kind == GET_JITTER_PHASE_COUNT {
+        // SAFETY: jitter phase count descriptor (0x1_0004).
+        let query = unsafe { &*desc.cast::<GetJitterPhaseCount>() };
+        if !query.out_phase_count.is_null() {
+            // SAFETY: caller provides a valid output pointer.
+            unsafe {
+                if *query.out_phase_count <= 0 {
+                    *query.out_phase_count = 1;
+                }
+            }
+        }
+    }
     if kind == GET_RENDER_RESOLUTION && code != OK {
         tracing::warn!(
             code,

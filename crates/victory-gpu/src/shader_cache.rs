@@ -23,10 +23,11 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// The encoding of entries ([`encode`]), part of the key. (0x4c00_0005:
-/// NVIDIA `raw_typed_loads` `raw_views` guard, SDWA 16-bit sext, wave-wide
-/// SCC store EXEC guards + per-lane fallback, water paired Wave64 FP32 / LDS init hoist.)
-const FORMAT: u32 = 0x4c00_0005;
+/// The encoding of entries ([`encode`]), part of the key. (0x4c00_0006:
+/// root-SRV `SLOT_CODE_TABLE`, NVIDIA `raw_typed_loads` `raw_views` guard,
+/// SDWA 16-bit sext, wave-wide SCC store EXEC guards + per-lane fallback,
+/// water paired Wave64 FP32 / LDS init hoist.)
+const FORMAT: u32 = 0x4c00_0006;
 
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
@@ -124,6 +125,7 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_PAIRS_SPILLED",
             "VICTORY_LDS_INIT_HOIST",
             "VICTORY_GROUP_SYNC_FULL",
+            "VICTORY_CODE_TABLE_PRIVATE",
             "VICTORY_LANE_SPLIT",
             "VICTORY_SCC_LOCAL_ANY",
             "VICTORY_THREAD_TICKET",
@@ -417,6 +419,13 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    // Last, and only when non-empty, so entries written without a code table stay readable.
+    if !s.code_table.is_empty() {
+        word(&mut out, s.code_table.len() as u32);
+        for &v in &s.code_table {
+            word(&mut out, v);
+        }
+    }
     out
 }
 
@@ -492,18 +501,27 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mut code_table = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        code_table.reserve(n.min(1 << 16));
+        for _ in 0..n {
+            code_table.push(r.word()?);
+        }
+    }
     r.0.is_empty().then_some((
         HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
+            stage,
+            dxil,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+            half_views,
+            code_table,
         },
         made_by,
     ))
@@ -541,6 +559,7 @@ mod tests {
                 shift: 5,
             }],
             half_views: vec![(0, 8), (4, 0)],
+            code_table: vec![7, 0xdead_beef],
         }
     }
 

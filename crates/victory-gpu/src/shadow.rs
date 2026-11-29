@@ -492,17 +492,30 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
         return (16, 512);
     };
     let budget_mb = budget_bytes >> 20;
+    if small_card(local_vram_budget) {
+        return (16, SMALL_CARD_MAX_MB);
+    }
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
     if budget_mb <= TWELVE_GIB_MB {
-        // 1 MiB and 1 GiB on 8-12 GB cards: moves most hot title buffers onto
-        // card memory without crowding out textures on 8 GB GPUs.
+        // 1 MiB and 1 GiB on >8–12 GB cards: moves most hot title buffers onto
+        // card memory without crowding out textures on 12 GB GPUs.
         (1, 1024)
     } else if budget_mb < TWENTY_GIB_MB {
         (4, 2048)
     } else {
         (1, (budget_mb / 4).min(8192))
     }
+}
+
+/// Cards with at most 8 GiB of local budget (6 and 8 GB cards): every title
+/// buffer of 64 KiB or more gets a copy in video memory, up to [`SMALL_CARD_MAX_MB`].
+/// Keeps hot skinning/compute buffers in VRAM instead of crossing PCIe every draw.
+const SMALL_CARD_MAX_MB: u64 = 1536;
+const SMALL_CARD_MIN_KB: u64 = 64;
+
+fn small_card(local_vram_budget: Option<u64>) -> bool {
+    local_vram_budget.is_some_and(|b| b >> 20 <= 8 * 1024)
 }
 
 /// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
@@ -546,6 +559,8 @@ fn card_limits() -> (u64, u64) {
             && kib > 0
         {
             min_bytes = kib << 10;
+        } else if small_card(vram_budget) && env_mb("VICTORY_CARD_BUFFERS_MIN_MB").is_none() {
+            min_bytes = SMALL_CARD_MIN_KB << 10;
         }
         if card_all() {
             min_bytes = 0;
@@ -6714,7 +6729,7 @@ pub(crate) fn exact_line(frames: f64) {
 mod window_tests {
     use super::{
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        small_card, tail_of, window_of, window_victims,
     };
 
     #[test]
@@ -6742,10 +6757,14 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure) keeps the old baseline; 8-12 GiB copy
-        // buffers from 1 MiB, up to 1 GiB.
+        // Unknown (WARP / query failure) keeps the old baseline; <= 8 GiB cards
+        // raise card buffer budget to 1536 MiB (with 64 KiB min default in
+        // `card_limits`), while >8–12 GiB copy from 1 MiB up to 1 GiB.
         assert_eq!(default_card_limits_mb(None), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (1, 1024));
+        assert!(small_card(Some(5600 * MIB)) && small_card(Some(8 * GIB)));
+        assert!(!small_card(None) && !small_card(Some(9 * GIB)));
+        assert_eq!(default_card_limits_mb(Some(5600 * MIB)), (16, 1536));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1536));
         assert_eq!(default_card_limits_mb(Some(11 * GIB)), (1, 1024));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (1, 1024));
 

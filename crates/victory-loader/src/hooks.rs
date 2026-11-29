@@ -26,6 +26,18 @@ struct Patch {
 /// calls (`mov dword ptr [0], imm32`) and a fallback right after the call.
 const WATCHDOG: &[Patch] = &[
     Patch {
+        what: "watchdog: disarm initial 30s frame counter",
+        rva: 0x2215acc,
+        expect: &[0xbd, 0x1e, 0x00, 0x00, 0x00],
+        new: &[0xbd, 0xff, 0xff, 0xff, 0x7f],
+    },
+    Patch {
+        what: "watchdog: disarm per-frame 30s counter reset",
+        rva: 0x2215bfd,
+        expect: &[0xbd, 0x1e, 0x00, 0x00, 0x00],
+        new: &[0xbd, 0xff, 0xff, 0xff, 0x7f],
+    },
+    Patch {
         what: "watchdog: skip the call and the fallback fault",
         rva: 0x2215c27,
         expect: &[0x48, 0x8B, 0x05, 0x1A, 0x07, 0xFA, 0x04],

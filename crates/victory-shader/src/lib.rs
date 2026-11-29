@@ -28,9 +28,9 @@ pub mod structure;
 /// how many came out different: if any did, the bump was due.
 /// (0x4c00_0001 and up: the Linux tree's, with #927's half views, raw
 /// typed loads guarded by `raw_views() != 0`, SDWA 16-bit sext, wave-wide
-/// SCC store guards + per-lane fallback, water paired wave64 reductions, and
-/// RDNA2 inverted static-sampler LOD clamping.)
-pub const TRANSLATOR_VERSION: u32 = 0x4c00_0005;
+/// SCC store guards + per-lane fallback, water paired wave64 reductions,
+/// RDNA2 inverted static-sampler LOD clamping, and root-SRV `SLOT_CODE_TABLE`.)
+pub const TRANSLATOR_VERSION: u32 = 0x4c00_0006;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

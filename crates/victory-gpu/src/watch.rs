@@ -2101,6 +2101,20 @@ fn placeholder(block: usize) -> bool {
     // (Class 3 answers with the kind of memory in that word, not the flags.)
     const MEMORY_REGION_INFORMATION_EX: u32 = 7;
     const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
+    const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003_u32 as i32;
+    static UNKNOWN_CLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let reserved_lookup = || {
+        let at = block * BLOCK;
+        PLACEHOLDERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(_, end)| at < *end)
+    };
+    if UNKNOWN_CLASS.load(std::sync::atomic::Ordering::Relaxed) {
+        return reserved_lookup();
+    }
     let mut region = Region::default();
     // SAFETY: the answer's room and its size.
     let status = unsafe {
@@ -2116,16 +2130,13 @@ fn placeholder(block: usize) -> bool {
     if status >= 0 {
         return region.region_type & PLACEHOLDER_RESERVATION != 0;
     }
+    if status == STATUS_INVALID_INFO_CLASS && !UNKNOWN_CLASS.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("the host does not support MemoryRegionInformationEx: using runtime placeholder reservations");
+    }
     // Wine has no class 7 (and its class 6 says no kind): what the runtime
     // reserved as placeholders for the title answers instead, avoiding tens
-    // of thousands of VirtualQuery calls contending on Wine's virtual_mutex.
-    let at = block * BLOCK;
-    PLACEHOLDERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range(..=at)
-        .next_back()
-        .is_some_and(|(_, end)| at < *end)
+    // of thousands of NtQueryVirtualMemory calls contending on Wine's virtual_mutex.
+    reserved_lookup()
 }
 
 /// The placeholder reservations the runtime made for the title, start to end
