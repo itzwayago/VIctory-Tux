@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -30,8 +30,6 @@ use windows::core::PCSTR;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
-
-mod writer;
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
@@ -47,6 +45,10 @@ fn on() -> bool {
 
 struct Book {
     dir: PathBuf,
+    /// The files are read on the book's own thread; until they are, what the
+    /// title creates waits in `waiting`.
+    loaded: bool,
+    waiting: Vec<Noted>,
     keys: HashSet<[u8; 16]>,
     shaders: HashSet<[u8; 32]>,
     /// Not yet written: shaders, then pipelines.
@@ -54,145 +56,151 @@ struct Book {
     added: usize,
 }
 
-struct Recorder {
-    book: Mutex<Book>,
-    writer: writer::Writer,
+struct Noted {
+    id: [u8; 16],
+    shaders: Vec<Arc<Shader>>,
+    state: Option<Vec<u8>>,
 }
 
-static BOOK: OnceLock<Option<Recorder>> = OnceLock::new();
+impl Book {
+    fn new(dir: PathBuf) -> Self {
+        Book {
+            dir,
+            loaded: false,
+            waiting: Vec::new(),
+            keys: HashSet::new(),
+            shaders: HashSet::new(),
+            new: Default::default(),
+            added: 0,
+        }
+    }
 
-fn book() -> Option<&'static Recorder> {
-    BOOK.get_or_init(|| {
-        let dir = super::library::folder().filter(|_| on())?;
-        std::fs::create_dir_all(&dir).ok()?;
-        let mut keys = HashSet::new();
-        let mut shaders = HashSet::new();
-        let ends = [
-            walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
-            walk_pipelines(&dir, |_, bytes| {
-                keys.extend(bytes.first_chunk::<16>().copied());
-            }),
-        ];
-        for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
-            let path = dir.join(file);
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
-            {
-                let _ = f.set_len(end);
+    fn note(&mut self, id: [u8; 16], shaders: &[Arc<Shader>], state: Option<&[u8]>) {
+        if !self.loaded {
+            self.waiting.push(Noted { id, shaders: shaders.to_vec(), state: state.map(<[u8]>::to_vec) });
+            return;
+        }
+        if shaders.is_empty() || !self.keys.insert(id) {
+            return;
+        }
+        let mut entry = id.to_vec();
+        entry.push(shaders.len() as u8);
+        for s in shaders {
+            let hash = *blake3::hash(&s.container).as_bytes();
+            let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
+            entry.push(stage);
+            entry.extend(hash);
+            if self.shaders.insert(hash) {
+                let new = &mut self.new[0];
+                new.push(stage);
+                new.extend(hash);
+                new.extend((s.container.len() as u32).to_le_bytes());
+                new.extend(&s.container);
             }
         }
-        tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
-        Some(Recorder {
-            writer: writer::Writer::start(flush).ok()?,
-            book: Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }),
-        })
-    })
-    .as_ref()
+        entry.push(u8::from(state.is_some()));
+        entry.extend(state.unwrap_or_default());
+        self.new[1].extend((entry.len() as u32).to_le_bytes());
+        self.new[1].extend(entry);
+        self.added += 1;
+    }
+
+    /// The files were read: what waited is noted against them.
+    fn read(&mut self, keys: HashSet<[u8; 16]>, shaders: HashSet<[u8; 32]>) {
+        self.keys.extend(keys);
+        self.shaders.extend(shaders);
+        self.loaded = true;
+        for w in std::mem::take(&mut self.waiting) {
+            self.note(w.id, &w.shaders, w.state.as_deref());
+        }
+    }
+
+    /// What is to be written, and where.
+    fn take(&mut self) -> Option<(PathBuf, [Vec<u8>; 2], usize)> {
+        (self.added > 0).then(|| (self.dir.clone(), std::mem::take(&mut self.new), std::mem::take(&mut self.added)))
+    }
 }
 
-/// The title created a pipeline.
+static BOOK: OnceLock<Option<&'static Mutex<Book>>> = OnceLock::new();
+
+fn book() -> Option<&'static Mutex<Book>> {
+    *BOOK.get_or_init(|| {
+        let dir = super::library::folder().filter(|_| on())?;
+        let book: &'static Mutex<Book> = Box::leak(Box::new(Mutex::new(Book::new(dir.clone()))));
+        let spawned = std::thread::Builder::new().name("victory-known".into()).spawn(move || {
+            let (keys, shaders) = read(&dir);
+            tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
+            book.lock().unwrap_or_else(|e| e.into_inner()).read(keys, shaders);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                flush(book);
+            }
+        });
+        spawned.ok().map(|_| book)
+    })
+}
+
+/// The keys and shaders in the files in `dir`, each file cut back to its
+/// last whole entry so that what is added after it can be read.
+fn read(dir: &Path) -> (HashSet<[u8; 16]>, HashSet<[u8; 32]>) {
+    let _ = std::fs::create_dir_all(dir);
+    let mut keys = HashSet::new();
+    let mut shaders = HashSet::new();
+    let ends = [
+        walk_shaders(dir, |_, hash, _, _| {
+            shaders.insert(hash);
+        }),
+        // (A read that fails truncates nothing: its end is past any length.)
+        walk_pipelines(dir, |_, bytes| {
+            keys.extend(bytes.first_chunk::<16>().copied());
+        })
+        .unwrap_or(u64::MAX),
+    ];
+    for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
+        let path = dir.join(file);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
+            && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
+        {
+            let _ = f.set_len(end);
+        }
+    }
+    (keys, shaders)
+}
+
+/// The title created a pipeline. The book is read on its own thread, so the
+/// first of these does not wait for the files.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
-    let Some(recorder) = book() else { return };
+    let Some(book) = book() else { return };
+    if shaders.is_empty() {
+        return;
+    }
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
         *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
     }
-    let mut book = recorder.book.lock().unwrap_or_else(|e| e.into_inner());
-    if shaders.is_empty() || !book.keys.insert(id) {
-        return;
-    }
-    let mut entry = id.to_vec();
-    entry.push(shaders.len() as u8);
-    for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
-        let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
-        entry.push(stage);
-        entry.extend(hash);
-        if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
-        }
-    }
-    entry.push(u8::from(graphics.is_some()));
-    if let Some(g) = graphics {
-        g.put(&mut entry);
-    }
-    book.new[1].extend((entry.len() as u32).to_le_bytes());
-    book.new[1].extend(entry);
-    book.added += 1;
+    let state = graphics.map(|g| {
+        let mut bytes = Vec::new();
+        g.put(&mut bytes);
+        bytes
+    });
+    book.lock().unwrap_or_else(|e| e.into_inner()).note(id, shaders, state.as_deref());
 }
 
-/// Appends pipelines noted since the last successful write, if the book is active.
-pub fn flush() {
-    let Some(Some(recorder)) = BOOK.get() else { return };
-    flush_book(&recorder.book);
-}
-
-/// Gives the existing writer a short chance to save after the fatal GPU report.
-pub fn flush_on_gpu_failure() {
-    if let Some(Some(recorder)) = BOOK.get() {
-        recorder.writer.request_flush(std::time::Duration::from_millis(250));
-    }
-}
-
-fn flush_book(book: &Mutex<Book>) {
-    // The timer and shutdown may both flush. Keep their writes in order while
-    // allowing the title to note more pipelines during disk I/O.
-    static WRITER: Mutex<()> = Mutex::new(());
-    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let (dir, mut new, added) = {
-        let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-        if book.added == 0 {
-            return;
-        }
-        (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
-    };
-    for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
-        if bytes.is_empty() {
-            continue;
-        }
+/// Writes what was noted.
+fn flush(book: &Mutex<Book>) {
+    let Some((dir, new, added)) = book.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    for (file, bytes) in [SHADERS, PIPELINES].iter().zip(&new) {
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(dir.join(file))
-            .and_then(|f| append_bytes(f, bytes));
+            .and_then(|mut f| f.write_all(bytes));
         if let Err(e) = written {
-            let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
-            for (mut older, newer) in new.into_iter().zip(&mut book.new) {
-                if !older.is_empty() {
-                    older.append(newer);
-                    *newer = older;
-                }
-            }
-            book.added += added;
-            drop(book);
-            tracing::warn!(error = %e, file, "keeping unwritten title pipelines for retry");
+            tracing::warn!(error = %e, file, "title pipelines not written down");
             return;
         }
     }
     tracing::info!(pipelines = added, "title pipelines written down");
-}
-
-/// A failed append may already have written a prefix of a record.
-fn append_bytes(mut out: impl Write, bytes: &mut Vec<u8>) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
-    let mut written = 0;
-    let result = loop {
-        if written == bytes.len() {
-            break Ok(());
-        }
-        match out.write(&bytes[written..]) {
-            Ok(0) => break Err(Error::from(ErrorKind::WriteZero)),
-            Ok(n) => written += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => break Err(e),
-        }
-    };
-    bytes.drain(..written);
-    result
 }
 
 /// Calls `f` with each container's stage, hash, place and length; where the
@@ -218,31 +226,55 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
+    let file = match std::fs::File::open(dir.join(PIPELINES)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        other => other?,
+    };
+    let len = file.metadata()?.len();
+    // Snapshot the length: writers may append while warm workers scan.
+    scan_records(BufReader::with_capacity(64 << 10, file.take(len)), len, f)
+}
+
+fn scan_records(mut reader: impl BufRead, len: u64, mut f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
+    let mut entry = Vec::new();
     let (mut at, mut n) = (0, 0);
-    while let Some(head) = bytes.get(at..at + 4) {
-        let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        let Some(entry) = bytes.get(at + 4..at + 4 + size) else { break };
-        f(n, entry);
-        (at, n) = (at + 4 + size, n + 1);
+    while len - at >= 4 {
+        let mut head = [0; 4];
+        reader.read_exact(&mut head)?;
+        let size = u32::from_le_bytes(head);
+        if u64::from(size) > len - at - 4 {
+            break; // Torn tail: never allocate from an unchecked length.
+        }
+        let size = size as usize;
+        if let Some(bytes) = reader.fill_buf()?.get(..size) {
+            f(n, bytes);
+            reader.consume(size);
+        } else {
+            // Only a record crossing a read boundary needs scratch space.
+            entry.resize(size, 0);
+            reader.read_exact(&mut entry)?;
+            f(n, &entry);
+        }
+        at += 4 + size as u64;
+        n += 1;
     }
-    at as u64
+    Ok(at)
 }
 
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
-    walk_pipelines(dir, |_, _| n += 1);
+    if walk_pipelines(dir, |_, _| n += 1).is_err() { return 0 }
     n
 }
 
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
-    walk_pipelines(dir, |_, e| {
+    if walk_pipelines(dir, |_, e| {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
-    });
+    }).is_err() { all.clear() }
     all
 }
 
@@ -254,27 +286,8 @@ pub fn fingerprint() -> String {
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
-    // Include host NVIDIA driver build when present (DXGI reports vkd3d's own version under Wine).
-    let build = host_driver_build();
-    if !build.is_empty() {
-        h.update(&build);
-    }
+    h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
-}
-
-/// The host kernel driver's own build string when running on NVIDIA Linux
-/// under Wine/Proton (or native Linux); empty on Windows or other vendors.
-fn host_driver_build() -> Vec<u8> {
-    ["Z:\\proc\\driver\\nvidia\\version", "/proc/driver/nvidia/version"]
-        .iter()
-        .find_map(|path| std::fs::read(path).ok())
-        .map(|bytes| first_line(&bytes).to_vec())
-        .unwrap_or_default()
-}
-
-fn first_line(bytes: &[u8]) -> &[u8] {
-    let line = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-    line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -283,21 +296,36 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
+/// The translations and the host pipeline library of a run are in the cache
+/// folder `shaders`'s neighbours: what [`make`] makes from now on is stored in
+/// that library (`victory preload`), which the runs load at their start.
+pub fn use_library(shaders: PathBuf) {
+    super::library::use_pipeline_cache(shaders.with_file_name("pipelines"));
+    crate::shader_cache::use_shader_cache(shaders);
+}
+
+/// Writes the library [`use_library`] filled.
+pub fn keep_library() {
+    super::library::save(true);
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
+    if walk_pipelines(dir, |n, bytes| {
         if wanted.contains(&n) {
             entries.insert(n, bytes.to_vec());
         }
-    });
+    }).is_err() { return }
     let mut read = |hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
@@ -314,6 +342,33 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+}
+
+/// The shaders and graphics states of the pipelines known in `dir` whose keys
+/// `wanted` holds (as the early list writes them), in the file's order.
+#[allow(clippy::type_complexity)]
+pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
+    let mut entries = Vec::new();
+    // (A failed read leaves the entries read before it.)
+    let _ = walk_pipelines(dir, |_, bytes| {
+        let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        if wanted.contains(&key) {
+            entries.push(bytes.to_vec());
+        }
+    });
+    let mut read = |hash: &[u8; 32]| {
+        let &(_, at, len) = places.get(hash)?;
+        let mut bytes = vec![0; len as usize];
+        file.seek(SeekFrom::Start(at)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    entries.iter().filter_map(|entry| parse(entry, &mut read)).collect()
 }
 
 #[allow(clippy::type_complexity)]
@@ -489,73 +544,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn driver_build_is_read_where_there_is_one() {
-        let build = super::host_driver_build();
-        if std::path::Path::new("Z:\\proc\\driver\\nvidia\\version").exists()
-            || std::path::Path::new("/proc/driver/nvidia/version").exists()
-        {
-            assert!(build.starts_with(b"NVRM version"));
-        }
-    }
-
-    #[test]
-    fn driver_build_is_the_first_line() {
-        let v = b"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  580.196.07  Release Build\nGCC version: 16\n";
-        assert_eq!(super::first_line(v), &v[..v.iter().position(|&b| b == b'\n').unwrap()]);
-        assert_eq!(super::first_line(b"a\r\nb"), b"a");
-        assert_eq!(super::first_line(b""), b"");
-        assert_ne!(
-            super::first_line(b"NVRM version: x 580.196.07"),
-            super::first_line(b"NVRM version: x 620.73.04")
-        );
-    }
-
-    #[test]
-    fn failed_open_retries_before_later_records() {
-        for blocked in [SHADERS, PIPELINES] {
-            let tmp = tempfile::tempdir().unwrap();
-            let dir = tmp.path();
-            let book = Mutex::new(Book {
-                dir: dir.into(),
-                keys: HashSet::new(),
-                shaders: HashSet::new(),
-                new: [vec![1], vec![11]],
-                added: 1,
-            });
-            std::fs::create_dir(dir.join(blocked)).unwrap();
-            flush_book(&book);
-            std::fs::remove_dir(dir.join(blocked)).unwrap();
-            {
-                let mut b = book.lock().unwrap();
-                assert_eq!(b.added, 1);
-                b.new[0].push(2);
-                b.new[1].push(12);
-                b.added += 1;
-            }
-            flush_book(&book);
-            flush_book(&book);
-            assert_eq!(std::fs::read(dir.join(SHADERS)).unwrap(), [1, 2]);
-            assert_eq!(std::fs::read(dir.join(PIPELINES)).unwrap(), [11, 12]);
-            assert_eq!(book.lock().unwrap().added, 0);
-        }
-    }
-
-    #[test]
-    fn a_short_write_keeps_only_the_unwritten_suffix() {
-        let mut pending = vec![1, 2, 3, 4, 5];
-        let mut first = [0; 2];
-        // A fixed-size output accepts the prefix, then returns Ok(0).
-        let err = append_bytes(&mut first[..], &mut pending).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
-        assert_eq!(first, [1, 2]);
-        assert_eq!(pending, [3, 4, 5]);
-        let mut rest = Vec::new();
-        append_bytes(&mut rest, &mut pending).unwrap();
-        assert!(pending.is_empty());
-        assert_eq!(rest, [3, 4, 5]);
-    }
-
-    #[test]
     fn a_state_comes_back_as_it_was() {
         let mut g = GraphicsState { sample_mask: 7, depth_bounds: true, ..Default::default() };
         g.rasterizer.DepthBias = -3;
@@ -589,6 +577,33 @@ mod tests {
     }
 
     #[test]
+    fn streamed_records_match_whole_records_at_every_truncation() {
+        let records: [&[u8]; 5] = [b"", b"abc", &[42; 173], b"", b"last"];
+        let full: Vec<u8> = records.iter().flat_map(|r| {
+            (r.len() as u32).to_le_bytes().into_iter().chain(r.iter().copied())
+        }).chain(u32::MAX.to_le_bytes()).collect();
+        for cap in [1, 4, 17, 256] {
+            for len in 0..=full.len() {
+                let mut end = 0;
+                let want = records.iter().take_while(|r| {
+                    if end + 4 + r.len() > len { return false }
+                    end += 4 + r.len(); true
+                }).count();
+                let mut count = 0;
+                let actual = scan_records(BufReader::with_capacity(cap, &full[..len]), len as u64, |i, row| {
+                    assert_eq!(i, count);
+                    assert_eq!(row, records[i]);
+                    count += 1;
+                }).unwrap();
+                assert_eq!((actual, count), (end as u64, want));
+            }
+        }
+        // A short read of a length-validated record is an I/O error, not a
+        // torn-tail offset that book() is allowed to truncate the file to.
+        assert!(scan_records(BufReader::new(&full[..7]), 17, |_, _| ()).is_err());
+    }
+
+    #[test]
     fn a_torn_end_is_not_read() {
         let dir = std::env::temp_dir().join(format!("victory-known-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -600,7 +615,7 @@ mod tests {
         std::fs::write(dir.join(PIPELINES), &bytes[..bytes.len() - 5]).unwrap();
         assert_eq!(count(&dir), 2);
         assert_eq!(keys(&dir)[1], "01".repeat(16));
-        assert_eq!(walk_pipelines(&dir, |_, _| ()), 48);
+        assert_eq!(walk_pipelines(&dir, |_, _| ()).unwrap(), 48);
         let mut shader = vec![5u8];
         shader.extend([9; 32]);
         shader.extend(4u32.to_le_bytes());
@@ -611,6 +626,66 @@ mod tests {
         let mut seen = Vec::new();
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("victory-known-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn what_waited_is_noted_against_the_files() {
+        let dir = scratch("waited");
+        let a = super::super::shader("pixel", b"known test a");
+        let b = super::super::shader("pixel", b"known test b");
+        let mut book = Book::new(dir.clone());
+        book.note([1; 16], std::slice::from_ref(&a), None);
+        book.note([2; 16], &[a.clone(), b.clone()], Some(&[7, 8]));
+        book.note([2; 16], &[a.clone(), b.clone()], Some(&[7, 8]));
+        book.note([3; 16], &[], None);
+        assert!(book.take().is_none());
+        let mut shader = vec![1u8];
+        shader.extend(blake3::hash(&a.container).as_bytes());
+        shader.extend((a.container.len() as u32).to_le_bytes());
+        shader.extend(&a.container);
+        std::fs::write(dir.join(SHADERS), &shader).unwrap();
+        let mut entry = 17u32.to_le_bytes().to_vec();
+        entry.extend([1; 16]);
+        entry.push(0);
+        std::fs::write(dir.join(PIPELINES), &entry).unwrap();
+        let (keys, shaders) = read(&dir);
+        book.read(keys, shaders);
+        assert!(book.waiting.is_empty());
+        let (_, new, added) = book.take().expect("one new pipeline");
+        assert_eq!(added, 1);
+        assert_eq!(new[0].len(), 37 + b.container.len());
+        assert_eq!(&new[0][1..33], blake3::hash(&b.container).as_bytes());
+        assert_eq!(&new[1][4..20], &[2; 16]);
+        assert_eq!(&new[1][new[1].len() - 3..], &[1, 7, 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_torn_end_is_cut_before_anything_is_added() {
+        let dir = scratch("cut");
+        let mut bytes = Vec::new();
+        for n in 0..2u8 {
+            bytes.extend(20u32.to_le_bytes());
+            bytes.extend([n; 20]);
+        }
+        std::fs::write(dir.join(PIPELINES), &bytes[..bytes.len() - 5]).unwrap();
+        let c = super::super::shader("pixel", b"known test c");
+        let mut book = Book::new(dir.clone());
+        book.note([9; 16], &[c], None);
+        let (known, shaders) = read(&dir);
+        book.read(known, shaders);
+        flush(&Mutex::new(book));
+        assert_eq!(count(&dir), 2);
+        assert_eq!(keys(&dir)[1], "09".repeat(16));
+        assert_eq!(walk_shaders(&dir, |_, _, _, _| ()), 37 + 12);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

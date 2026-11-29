@@ -53,35 +53,28 @@ impl Fields {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
         let min_lod = finite_lod(self.min_lod, 0.0);
-        // Without a mip filter the console ignores the sampler's LOD fields
-        // and samples the base level. With one, its minimum wins an inverted
-        // range; D3D12's order would choose the maximum instead.
-        let (min_lod, max_lod) = if self.mip == 0 {
-            (0.0, 0.0)
+        // Without a mip filter the console clamps sampling to `min_lod`.
+        let max_lod = if self.mip == 0 {
+            min_lod
         } else {
-            (min_lod, finite_lod(self.max_lod, min_lod).max(min_lod))
-        };
-        let mut bias = if self.bias.is_nan() { 0.0 } else { self.bias };
-        // Mild optional mip LOD bias for non-comparison mipmapped samplers
-        // (`VICTORY_MIP_BIAS`, unset = 0.0); leaves UI/shadow/reduction samplers alone.
-        if self.mip > 0 && reduction == 0 && max_lod > min_lod {
-            let extra = mip_bias_override();
-            if extra != 0.0 {
-                bias += extra;
-            }
-        }
-        let max_aniso = if aniso {
-            self.anisotropy.clamp(1, max_aniso_cap())
-        } else {
-            1
+            finite_lod(self.max_lod, min_lod).max(min_lod)
         };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
-            MipLODBias: bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX),
-            MaxAnisotropy: max_aniso,
+            MipLODBias: if self.bias.is_nan() {
+                0.0
+            } else {
+                self.bias
+                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+            },
+            MaxAnisotropy: if aniso {
+                self.anisotropy.clamp(1, 16)
+            } else {
+                1
+            },
             ComparisonFunc: if reduction == 1 {
                 D3D12_COMPARISON_FUNC(self.compare as i32)
             } else {
@@ -94,48 +87,60 @@ impl Fields {
     }
 }
 
-/// Optional cap on sampler anisotropy (`VICTORY_MAX_ANISO`, 1..=16; default 16).
-fn max_aniso_cap() -> u32 {
-    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("VICTORY_MAX_ANISO")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map_or(16, |n| n.clamp(1, 16))
-    })
+struct HeldDevice(#[allow(dead_code)] ID3D12Device);
+
+// SAFETY: `ID3D12Device` is a free-threaded COM object; held only to keep its
+// reference count positive so its raw pointer cannot be reused by a new device.
+unsafe impl Send for HeldDevice {}
+// SAFETY: as above.
+unsafe impl Sync for HeldDevice {}
+
+fn query_aniso_point_mip(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: the feature query writes the structure of the given size.
+    // Older runtimes may not recognize OPTIONS19; that means no support.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    }
+    .is_ok()
+        && options.AnisoFilterWithPointMipSupported.as_bool()
 }
 
-/// Optional additive mip LOD bias for plain mipmapped samplers
-/// (`VICTORY_MIP_BIAS`, finite f32; default 0.0).
-fn mip_bias_override() -> f32 {
-    static BIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *BIAS.get_or_init(|| {
-        std::env::var("VICTORY_MIP_BIAS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
-    })
-}
-
-/// Whether the host GPU filters anisotropically with point mips
-/// (`D3D12_OPTIONS19`, optional): asked once. Older runtimes do not know
-/// the query, which means no.
+/// Whether `device` filters anisotropically with point mips
+/// (`D3D12_OPTIONS19`, optional): cached per `ID3D12Device` while retaining a
+/// COM reference so raw device pointers cannot suffer ABA reuse across
+/// temporary test devices. Older runtimes do not know the query, which means no.
 pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: the feature query writes the structure of the given size.
-        unsafe {
-            device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool()
-    })
+    use std::sync::{OnceLock, RwLock};
+    use windows::core::Interface;
+    static FIRST: OnceLock<(usize, HeldDevice, bool)> = OnceLock::new();
+    let raw = device.as_raw() as usize;
+    let &(first_raw, _, first_val) = FIRST.get_or_init(|| {
+        (raw, HeldDevice(device.clone()), query_aniso_point_mip(device))
+    });
+    if first_raw == raw {
+        return first_val;
+    }
+    static OTHERS: RwLock<Vec<(usize, HeldDevice, bool)>> = RwLock::new(Vec::new());
+    if let Some(&(_, _, val)) = OTHERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(d, _, _)| d == raw)
+    {
+        return val;
+    }
+    let val = query_aniso_point_mip(device);
+    let mut others = OTHERS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, existing)) = others.iter().find(|&&(d, _, _)| d == raw) {
+        return existing;
+    }
+    others.push((raw, HeldDevice(device.clone()), val));
+    val
 }
 
 /// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
@@ -278,13 +283,13 @@ mod tests {
     }
 
     #[test]
-    fn mip_none_ignores_lod_and_inverted_lod_range_clamps() {
+    fn mip_none_clamps_to_min_lod_and_inverted_lod_range_clamps() {
         let mut w = [0u32; 27];
         w[3] = 0; // mip none
         w[9] = 3.0f32.to_bits();
         w[10] = 8.0f32.to_bits();
         let d = console(&w, true);
-        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
+        assert_eq!((d.MinLOD, d.MaxLOD), (3.0, 3.0));
 
         w[9] = f32::NAN.to_bits();
         w[10] = 8.0f32.to_bits();
@@ -294,7 +299,7 @@ mod tests {
         w[9] = f32::INFINITY.to_bits();
         w[10] = 8.0f32.to_bits();
         let d = console(&w, true);
-        assert_eq!((d.MinLOD, d.MaxLOD), (0.0, 0.0));
+        assert_eq!((d.MinLOD, d.MaxLOD), (D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX));
 
         w[3] = 2; // linear mips
         w[9] = 4.0f32.to_bits();

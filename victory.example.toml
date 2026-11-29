@@ -7,14 +7,13 @@
 # Your own dump of the title.     env: VICTORY_GAME_DIR
 game_dir = 'D:\victory-data\game'
 
-# PC FidelityFX upscaler (FSR 3.1.6 / 4.1.2). env: VICTORY_FIDELITYFX_DIR
-# fidelityfx_dir = 'D:\victory-data\ffx'
-
-# NVIDIA DLSS Super Resolution (nvngx_dlss.dll). env: VICTORY_DLSS_DIR
-# dlss_dir = 'D:\victory-data\dlss'
-
 # Derived data. Default: %LOCALAPPDATA%\victory\cache.   env: VICTORY_CACHE_DIR
 # cache_dir = 'D:\victory-data\cache'
+
+# Wine: setting this directory opts in to sparse physical-page pool files.
+# VICTORY_FILE_BACKED_PAGES=0 disables; =1 uses this or <cache_dir>\physical-pages.
+# The default remains pagefile backing and does not change Wine's /tmp use.
+# physical_pages_dir = 'D:\victory-data\cache\physical-pages'
 
 # What titles save (persistent local storage), kept apart from the cache.
 # Default: %LOCALAPPDATA%\victory\data.   env: VICTORY_DATA_DIR

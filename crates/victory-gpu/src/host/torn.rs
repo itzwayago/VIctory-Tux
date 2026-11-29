@@ -35,29 +35,22 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_CHECK").is_some_and(|v| v == "1"))
 }
 
-/// Whether pieces whose fetched bytes do not match their flight's hash
-/// (torn while a later flight wrote them on the drawing queue) are skipped
-/// during landing instead of being merged into title memory
-/// (`VICTORY_FETCH_SKIP_TORN=0`: merge as before; on by default when
-/// `VICTORY_FETCH_CHECK=1`).
-pub(super) fn skip_torn() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_SKIP_TORN").is_none_or(|v| v != "0"))
-}
-
 /// A piece: its copy's number, and the piece.
 pub(super) type Piece = (u64, u32);
 
 /// Since the last frame-rate line: pieces fetched and hashed, those found
-/// suspect, those fetched because an earlier fetch was, and those skipped
-/// from landing because they were torn.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// suspect, and those fetched because an earlier fetch was.
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The pieces whose last fetch was not what a flight ended with.
 #[derive(Default)]
 pub(super) struct Suspects(HashSet<Piece>);
 
 impl Suspects {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether a flight that may write `piece` fetches it, its compare
     /// having flagged it or not.
     pub(super) fn wanted(&self, piece: Piece, flagged: bool) -> bool {
@@ -135,38 +128,22 @@ impl Check {
 
     /// Looks at the piece that part `i` of what is landed is of, if none of
     /// its parts was looked at: on the thread that lands it, just before, so
-    /// that its bytes are near. Returns `true` when the piece was torn
-    /// (fetched bytes do not match the flight's hash).
+    /// that its bytes are near.
     ///
     /// # Safety
     /// What was fetched is at `data`, and stays as it is during the call.
-    pub(super) unsafe fn look(&self, i: usize, data: usize) -> bool {
-        let idx = self.within[i];
-        let prev = self.found[idx].load(Ordering::Relaxed);
-        if prev != 0 {
-            return prev == 2;
+    pub(super) unsafe fn look(&self, i: usize, data: usize) {
+        let i = self.within[i];
+        if self.found[i].load(Ordering::Relaxed) != 0 {
+            return;
         }
-        let Some(hash) = self.of[idx].1 else {
-            return false;
+        let Some(hash) = self.of[i].1 else {
+            return;
         };
-        let (_, from, to, at) = &self.copies[idx];
+        let (_, from, to, at) = &self.copies[i];
         // SAFETY: the caller's.
         let bytes = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, to - from) };
-        let state = if self::hash(bytes) == hash { 1 } else { 2 };
-        self.found[idx].store(state, Ordering::Relaxed);
-        state == 2
-    }
-
-    /// Whether the piece that part `i` belongs to was found torn by [`Check::look`].
-    pub(super) fn is_torn(&self, i: usize) -> bool {
-        self.found[self.within[i]].load(Ordering::Relaxed) == 2
-    }
-
-    /// Notes `n` torn parts skipped from landing.
-    pub(super) fn note_skipped(n: u64) {
-        if n > 0 {
-            STATS[3].fetch_add(n, Ordering::Relaxed);
-        }
+        self.found[i].store(if self::hash(bytes) == hash { 1 } else { 2 }, Ordering::Relaxed);
     }
 
     /// All is landed: what was found is kept for later flights.

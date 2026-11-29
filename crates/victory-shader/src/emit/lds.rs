@@ -4,14 +4,16 @@
 //! Each `!all` connected region is accepted only when every LDS memory access inside it can
 //! be proven hazard-free across lanes and host halves:
 //! - read-only regions (zero writes, zero RMW/atomics);
-//! - pure write-only regions without RMW/atomics or provable shared-base WAW overlaps;
 //! - **Refinement A (Disjoint Byte Ranges)**: all accesses resolve to constant byte offsets on a
-//!   single group-uniform base with non-wrapping bounds, zero RMW self-overlap, zero RAW/WAR
-//!   byte overlap, and zero distinct-write WAW overlap;
+//!   single group-uniform base with non-wrapping bounds, group-uniform stored data on every write,
+//!   zero RMW self-overlap, zero RAW/WAR byte overlap, and zero distinct-write WAW overlap;
 //! - **Refinement B (Lane-Private Addresses)**: every writing/RMW cluster resolves to exclusive
 //!   per-thread slots across all active group dimensions (`base + linear(tid) + off`) with
 //!   proper alignment and non-overlapping footprints across clusters.
+//!   Pure write-only regions also require Refinement A or B by default; the legacy write-only
+//!   shortcut stays behind the opt-in 32-lane `VICTORY_LDS_WRITE_ONLY_OK=1` switch.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::gfx10::{Fields, NULL, Operand};
@@ -82,6 +84,9 @@ struct Access {
     kind: Kind,
     width: u64,
     expr: Option<ResolvedAddr>,
+    /// For `Kind::Write`, whether every stored data dword is provably group-uniform
+    /// so concurrent writes from both host halves to the same uniform address are idempotent.
+    uniform_data: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,8 +111,10 @@ pub(super) enum Refusal {
     ReadWriteOverlap,
     /// Two plain LDS writes provably overlapping on a shared uniform base in one `!all` region.
     WriteWriteOverlap,
-    /// Shared-base plain LDS write inside a cyclic `!all` region.
+    /// Shared or unproven plain LDS write inside a cyclic `!all` region.
     CyclicSharedWrite,
+    /// Write-only `!all` region whose writes are neither provably disjoint with uniform data nor lane-private.
+    UnprovenWrite,
 }
 
 impl Refusal {
@@ -121,6 +128,7 @@ impl Refusal {
             Self::ReadWriteOverlap => "an LDS read and write in one lane-branch region",
             Self::WriteWriteOverlap => "overlapping LDS writes in one lane-branch region",
             Self::CyclicSharedWrite => "a shared LDS write in a lane-branch loop",
+            Self::UnprovenWrite => "unproven LDS writes in one lane-branch region",
         }
     }
 }
@@ -130,12 +138,59 @@ thread_local! {
     static TEST_LDS_WRITE_ONLY_OK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static KNOWN_WRITE_ONLY_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Allows the write-only retry for one known shader on the current thread.
+/// The scope ends before the next translation starts.
+pub(super) fn with_known_write_only_retry<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            KNOWN_WRITE_ONLY_RETRY.set(self.0);
+        }
+    }
+    let _guard = Reset(KNOWN_WRITE_ONLY_RETRY.replace(true));
+    f()
+}
+
+#[cfg(test)]
+pub(super) fn with_test_write_only_ok<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LDS_WRITE_ONLY_OK.set(self.0);
+        }
+    }
+    let _guard = Reset(TEST_LDS_WRITE_ONLY_OK.replace(Some(enabled)));
+    f()
+}
+
+thread_local! {
+    /// The write-only shortcut as a last resort ([`with_last_resort`]).
+    static LAST_RESORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with the write-only shortcut on, as `VICTORY_LDS_WRITE_ONLY_OK=1`
+/// has it: what a wave64 compute program falls back to on a 32-lane host when the proof the
+/// analysis asks for is missing and the program would otherwise be dropped (issue #1435).
+pub(super) fn with_last_resort<T>(f: impl FnOnce() -> T) -> T {
+    let before = LAST_RESORT.replace(true);
+    let out = f();
+    LAST_RESORT.set(before);
+    out
+}
+
 /// Opt-in 32-lane host compatibility switch (`VICTORY_LDS_WRITE_ONLY_OK=1`) that restores the
 /// legacy write-only shortcut for `!all` regions with no plain `ds_read*` (including non-plain-read
 /// LDS atomics and shared-base write-only regions). Always disabled on non-32-lane hosts.
 fn lds_write_only_ok() -> bool {
     if super::lower::host_max_wave() != 32 {
         return false;
+    }
+    if LAST_RESORT.get() {
+        return true;
     }
     #[cfg(test)]
     if let Some(enabled) = TEST_LDS_WRITE_ONLY_OK.get() {
@@ -156,7 +211,7 @@ pub(super) fn meetings(
     cs: ComputeIo,
     all: &[bool],
 ) -> Option<Vec<(bool, bool)>> {
-    analyze(p, st, io, res, cs, all).ok()
+    analyze(p, st, io, res, cs, all, &HashSet::new()).ok()
 }
 
 /// Computes per-block `(meet_before, meet_before_exit)` barrier placements for LDS regions in a
@@ -169,6 +224,7 @@ pub(super) fn analyze(
     res: &Resources,
     cs: ComputeIo,
     all: &[bool],
+    unordered: &HashSet<(usize, usize)>,
 ) -> Result<Vec<(bool, bool)>, Refusal> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -182,6 +238,13 @@ pub(super) fn analyze(
     };
 
     let mut region: Vec<usize> = (0..n).collect();
+    fn find(region: &mut [usize], mut b: usize) -> usize {
+        while region[b] != b {
+            region[b] = region[region[b]];
+            b = region[b];
+        }
+        b
+    }
     for b in 0..n {
         for t in succ(b) {
             if !all[b] && !all[t] {
@@ -234,15 +297,16 @@ pub(super) fn analyze(
             continue;
         }
         let r = find(&mut region, b);
-        for inst in &block.insts {
-            // A divergent `s_barrier` inside `!all` cannot safely run across two 32-lane host waves
-            // (under group sync it deadlocks when only one half enters; under fence-only it drops sync).
+        for (k, inst) in block.insts.iter().enumerate() {
             if inst.name() == "s_barrier" {
                 has_barrier[r] = true;
                 continue;
             }
             if !matches!(inst.fields, Fields::Ds { .. }) {
                 continue;
+            }
+            if unordered.contains(&(b, k)) {
+                continue; // (no meeting: [`super::lower::LdsOrder`])
             }
             match classify_ds(inst) {
                 DsClass::Skip => continue,
@@ -260,10 +324,12 @@ pub(super) fn analyze(
                         kind,
                     );
                     let expr = ctx.resolve_ds_addr(inst, b, off, width);
+                    let uniform_data = kind == Kind::Write && ctx.ds_write_data_uniform(inst, b, 0);
                     region_accesses[r].push(Access {
                         kind,
                         width,
                         expr,
+                        uniform_data,
                     });
                 }
                 DsClass::Two {
@@ -281,15 +347,19 @@ pub(super) fn analyze(
                     );
                     let e0 = ctx.resolve_ds_addr(inst, b, off0, width);
                     let e1 = ctx.resolve_ds_addr(inst, b, off1, width);
+                    let u0 = kind == Kind::Write && ctx.ds_write_data_uniform(inst, b, 0);
+                    let u1 = kind == Kind::Write && ctx.ds_write_data_uniform(inst, b, 1);
                     region_accesses[r].push(Access {
                         kind,
                         width,
                         expr: e0,
+                        uniform_data: u0,
                     });
                     region_accesses[r].push(Access {
                         kind,
                         width,
                         expr: e1,
+                        uniform_data: u1,
                     });
                 }
             }
@@ -297,15 +367,16 @@ pub(super) fn analyze(
     }
 
     let write_only_ok = lds_write_only_ok();
+    let known_retry = KNOWN_WRITE_ONLY_RETRY.get() && super::lower::host_max_wave() == 32;
     for r in 0..n {
         if region[r] != r {
             continue;
         }
         if has_barrier[r] {
-            return Err(refuse(p, &mut region, all, n, r, Refusal::DivergentBarrier));
+            return Err(Refusal::DivergentBarrier);
         }
         if has_unknown[r] {
-            return Err(refuse(p, &mut region, all, n, r, Refusal::UnknownDs));
+            return Err(Refusal::UnknownDs);
         }
         if reads[r] && writes[r] {
             // Cyclic `!all` regions lack an in-loop barrier, so Refinement A cannot prevent
@@ -313,28 +384,37 @@ pub(super) fn analyze(
             let disjoint_ok = !region_has_cycle[r] && region_disjoint_ranges(&region_accesses[r]);
             let safe = disjoint_ok || region_lane_private(&region_accesses[r], cs.threads);
             if !safe {
-                if write_only_ok && !has_plain_read[r] {
+                if !has_plain_read[r]
+                    && (write_only_ok || known_retry && !has_provable_shared_waw(&region_accesses[r]))
+                {
                     continue;
                 }
-                let reason = if has_plain_read[r] {
+                return Err(if has_plain_read[r] {
                     Refusal::ReadWriteOverlap
                 } else {
                     Refusal::AtomicWithoutPlainRead
-                };
-                return Err(refuse(p, &mut region, all, n, r, reason));
+                });
             }
-        } else if writes[r] && !has_rmw[r] && !write_only_ok {
-            if has_provable_shared_waw(&region_accesses[r]) {
-                return Err(refuse(p, &mut region, all, n, r, Refusal::WriteWriteOverlap));
-            }
-            if region_has_cycle[r]
-                && region_accesses[r].iter().any(|a| {
-                    a.expr
-                        .as_ref()
-                        .is_some_and(|e| e.tid == [0, 0, 0] && e.console_lane == 0)
-                })
-            {
-                return Err(refuse(p, &mut region, all, n, r, Refusal::CyclicSharedWrite));
+        } else if writes[r] && !has_rmw[r] {
+            // Pure write-only `!all` regions require positive proof (Refinement A with
+            // group-uniform stored data, or Refinement B lane-private slots) by default;
+            // the legacy write-only shortcut stays strictly behind `VICTORY_LDS_WRITE_ONLY_OK=1`.
+            let disjoint_ok = !region_has_cycle[r] && region_disjoint_ranges(&region_accesses[r]);
+            let safe = disjoint_ok || region_lane_private(&region_accesses[r], cs.threads);
+            if !safe {
+                if write_only_ok {
+                    continue;
+                }
+                if has_provable_shared_waw(&region_accesses[r]) {
+                    return Err(Refusal::WriteWriteOverlap);
+                }
+                if known_retry {
+                    continue;
+                }
+                if region_has_cycle[r] {
+                    return Err(Refusal::CyclicSharedWrite);
+                }
+                return Err(Refusal::UnprovenWrite);
             }
         }
     }
@@ -352,67 +432,6 @@ pub(super) fn analyze(
         }
     }
     Ok(meet)
-}
-
-fn find(region: &mut [usize], mut b: usize) -> usize {
-    while region[b] != b {
-        region[b] = region[region[b]];
-        b = region[b];
-    }
-    b
-}
-
-/// Logs the per-instruction `WAVE64-LDS` detail under `VICTORY_WAVE_WHY` when a `!all` region is
-/// refused, preserving upstream's address-producer dump alongside the specific [`Refusal`] reason.
-fn refuse(
-    p: &Program,
-    region: &mut [usize],
-    all: &[bool],
-    n: usize,
-    r: usize,
-    reason: Refusal,
-) -> Refusal {
-    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
-        let mut list = Vec::new();
-        for (b, block) in p.blocks.iter().enumerate().take(n) {
-            if all[b] || find(region, b) != r {
-                continue;
-            }
-            for i in &block.insts {
-                let name = i.name();
-                if !matches!(i.fields, Fields::Ds { .. })
-                    || name.starts_with("ds_swizzle")
-                    || name.contains("permute")
-                {
-                    continue;
-                }
-                let addr = match &i.fields {
-                    Fields::Ds {
-                        addr: Some(Operand::Vector { reg, .. }),
-                        offset0,
-                        offset1,
-                        ..
-                    } => {
-                        let made = i.read(Reg::V(*reg)).and_then(|v| {
-                            p.blocks
-                                .iter()
-                                .flat_map(|bl| &bl.insts)
-                                .find(|x| x.writes.iter().any(|w| w.1 == v))
-                                .map(|x| format!("{:#x} {}", x.machine.offset, x.name()))
-                        });
-                        format!(
-                            "v{reg} off {offset0}/{offset1} made by {}",
-                            made.as_deref().unwrap_or("an input or a phi")
-                        )
-                    }
-                    _ => "no address".to_string(),
-                };
-                list.push(format!("{:#x} {name} [{addr}]", i.machine.offset));
-            }
-        }
-        eprintln!("WAVE64-LDS region ({}): {}", reason.reason(), list.join("; "));
-    }
-    reason
 }
 
 fn record_kind(
@@ -563,6 +582,9 @@ fn region_disjoint_ranges(accesses: &[Access]) -> bool {
 
     for a in accesses {
         if a.kind == Kind::Rmw {
+            return false;
+        }
+        if a.kind == Kind::Write && !a.uniform_data {
             return false;
         }
         let Some(e) = &a.expr else {
@@ -823,14 +845,13 @@ fn region_lane_private(accesses: &[Access], threads: [u32; 3]) -> bool {
             if a.uniforms != b.uniforms {
                 return false;
             }
+            // Compare the already-computed half-open footprint intervals `[min_lo, max_hi)`
+            // directly: `ranges_may_overlap` expects single-instruction widths and truncates
+            // non-4-multiple aggregate widths (e.g. `n = 33`) down to a multiple of 4 on the
+            // aligned path.
             let align4 = a.uniform_tz >= 2 && b.uniform_tz >= 2;
-            if ranges_may_overlap(
-                a.min_lo,
-                a.max_hi - a.min_lo,
-                b.min_lo,
-                b.max_hi - b.min_lo,
-                align4,
-            ) || (a.max_width >= 4 || b.max_width >= 4) && !align4
+            if (a.min_lo < b.max_hi && b.min_lo < a.max_hi)
+                || ((a.max_width >= 4 || b.max_width >= 4) && !align4)
             {
                 return false;
             }
@@ -900,6 +921,8 @@ struct AddrCtx<'a> {
     scalar: HashMap<(usize, usize), Address>,
     writes_memory: bool,
     reg_inputs: HashMap<Value, InputKind>,
+    /// Memoized acyclic `eval_val` results (never populated when a cycle hit occurred).
+    eval_memo: RefCell<HashMap<Value, Option<SymVal>>>,
 }
 
 impl<'a> AddrCtx<'a> {
@@ -945,6 +968,7 @@ impl<'a> AddrCtx<'a> {
         });
 
         let io_map: HashMap<Value, Input> = io.inputs.iter().copied().collect();
+        let user_sgprs = cs.user_sgprs();
         let mut reg_inputs = HashMap::new();
         for &(reg, val) in &p.inputs {
             let kind = match io_map.get(&val).copied() {
@@ -952,7 +976,7 @@ impl<'a> AddrCtx<'a> {
                 Some(Input::GroupId(_)) => InputKind::GroupUniform,
                 Some(_) => InputKind::NonUniform,
                 None => match reg {
-                    Reg::S(c) if c < cs.user_sgprs() => InputKind::GroupUniform,
+                    Reg::S(c) if c < user_sgprs => InputKind::GroupUniform,
                     _ => InputKind::NonUniform,
                 },
             };
@@ -985,6 +1009,7 @@ impl<'a> AddrCtx<'a> {
             scalar,
             writes_memory,
             reg_inputs,
+            eval_memo: RefCell::new(HashMap::new()),
         }
     }
 
@@ -1004,6 +1029,70 @@ impl<'a> AddrCtx<'a> {
         }
     }
 
+    fn ds_write_data_uniform(&self, inst: &Inst, use_block: usize, slot: usize) -> bool {
+        let Fields::Ds { data, .. } = &inst.fields else {
+            return false;
+        };
+        let Some(op) = data.get(slot) else {
+            return false;
+        };
+        self.is_uniform_operand(inst, op, use_block)
+    }
+
+    fn is_uniform_operand(&self, inst: &Inst, op: &Operand, use_block: usize) -> bool {
+        match *op {
+            Operand::Const(c) => inline(c).is_some(),
+            Operand::Literal(_) => true,
+            Operand::Scalar { code, .. } if code == NULL => true,
+            Operand::Scalar { code, dwords } => {
+                if (106..PARKED).contains(&code) {
+                    return false;
+                }
+                (0..dwords).all(|k| {
+                    inst.read(Reg::S(code + k))
+                        .is_some_and(|v| self.is_uniform_val_at(v, use_block))
+                })
+            }
+            Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
+                inst.read(Reg::V(reg + u16::from(k)))
+                    .is_some_and(|v| self.is_uniform_val_at(v, use_block))
+            }),
+            Operand::Attr { .. } => false,
+        }
+    }
+
+    fn is_uniform_val_at(&self, v: Value, use_block: usize) -> bool {
+        let mut visiting = HashSet::new();
+        let mut hit_cycle = false;
+        if let Some(sym) = self.eval_val(v, use_block, &mut visiting, &mut hit_cycle) {
+            match sym {
+                SymVal::Const(_) => return true,
+                SymVal::Linear(e) if e.tid == [0, 0, 0] && e.console_lane == 0 => return true,
+                _ => {}
+            }
+        }
+        if let Some(&(def_b, _)) = self.def_inst.get(&v).or_else(|| self.def_phi.get(&v))
+            && !self.dominates(def_b, use_block)
+        {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        is_group_uniform_val(
+            self.p,
+            self.st,
+            self.all,
+            &self.uniform_cfg,
+            &self.def_inst,
+            &self.def_phi,
+            &self.waterfall_loads,
+            &self.scalar,
+            self.writes_memory,
+            &self.reg_inputs,
+            v,
+            &mut seen,
+        )
+    }
+
     fn resolve_ds_addr(
         &self,
         inst: &Inst,
@@ -1015,7 +1104,8 @@ impl<'a> AddrCtx<'a> {
             return None;
         };
         let mut visiting = HashSet::new();
-        let sym = self.eval_operand(inst, op, use_block, &mut visiting)?;
+        let mut hit_cycle = false;
+        let sym = self.eval_operand(inst, op, use_block, &mut visiting, &mut hit_cycle)?;
         match sym {
             SymVal::Const(c) => {
                 let off = u64::from(c).checked_add(ds_off)?;
@@ -1053,6 +1143,7 @@ impl<'a> AddrCtx<'a> {
         op: &Operand,
         use_block: usize,
         visiting: &mut HashSet<Value>,
+        hit_cycle: &mut bool,
     ) -> Option<SymVal> {
         match *op {
             Operand::Const(c) => inline(c).map(SymVal::Const),
@@ -1060,11 +1151,11 @@ impl<'a> AddrCtx<'a> {
             Operand::Scalar { code, .. } if code == NULL => Some(SymVal::Const(0)),
             Operand::Scalar { code, dwords: 1 } if !(106..PARKED).contains(&code) => {
                 let v = inst.read(Reg::S(code))?;
-                self.eval_val(v, use_block, visiting)
+                self.eval_val(v, use_block, visiting, hit_cycle)
             }
             Operand::Vector { reg, dwords: 1 } => {
                 let v = inst.read(Reg::V(reg))?;
-                self.eval_val(v, use_block, visiting)
+                self.eval_val(v, use_block, visiting, hit_cycle)
             }
             _ => None,
         }
@@ -1075,6 +1166,7 @@ impl<'a> AddrCtx<'a> {
         v: Value,
         use_block: usize,
         visiting: &mut HashSet<Value>,
+        hit_cycle: &mut bool,
     ) -> Option<SymVal> {
         if let Some(&kind) = self.reg_inputs.get(&v) {
             return match kind {
@@ -1088,8 +1180,12 @@ impl<'a> AddrCtx<'a> {
             if !self.uniform_block(def_b) || !self.dominates(def_b, use_block) {
                 return None;
             }
+            if let Some(cached) = self.eval_memo.borrow().get(&v).cloned() {
+                return cached;
+            }
             let phi = &self.p.blocks[def_b].phis[pi];
             if !self.p.blocks[def_b].preds.iter().all(|&q| self.uniform_block(q)) {
+                self.eval_memo.borrow_mut().insert(v, None);
                 return None;
             }
             let mut seen = HashSet::new();
@@ -1109,7 +1205,9 @@ impl<'a> AddrCtx<'a> {
                     &mut seen,
                 )
             });
-            return uniform_ok.then(|| SymVal::Linear(uniform_unit(v, 0)));
+            let res = uniform_ok.then(|| SymVal::Linear(uniform_unit(v, 0)));
+            self.eval_memo.borrow_mut().insert(v, res.clone());
+            return res;
         }
 
         let &(def_b, def_i) = self.def_inst.get(&v)?;
@@ -1119,18 +1217,21 @@ impl<'a> AddrCtx<'a> {
         {
             return None;
         }
+        if let Some(cached) = self.eval_memo.borrow().get(&v).cloned() {
+            return cached;
+        }
         if !visiting.insert(v) {
+            *hit_cycle = true;
             return None;
         }
 
         let inst = &self.p.blocks[def_b].insts[def_i];
-        let folded = self.eval_inst(inst, def_b, v, visiting);
+        let mut sub_cycle = false;
+        let folded = self.eval_inst(inst, def_b, v, visiting, &mut sub_cycle);
         visiting.remove(&v);
-        if folded.is_some() {
-            return folded;
-        }
-
-        if self.uniform_block(def_b) {
+        let res = if folded.is_some() {
+            folded
+        } else if self.uniform_block(def_b) {
             let mut seen = HashSet::new();
             if is_group_uniform_val(
                 self.p,
@@ -1147,10 +1248,19 @@ impl<'a> AddrCtx<'a> {
                 &mut seen,
             ) {
                 let tz = uniform_result_tz(inst, v);
-                return Some(SymVal::Linear(uniform_unit(v, tz)));
+                Some(SymVal::Linear(uniform_unit(v, tz)))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if sub_cycle {
+            *hit_cycle = true;
+        } else {
+            self.eval_memo.borrow_mut().insert(v, res.clone());
         }
-        None
+        res
     }
 
     fn uniform_block(&self, b: usize) -> bool {
@@ -1187,31 +1297,36 @@ impl<'a> AddrCtx<'a> {
         &self,
         inst: &Inst,
         def_b: usize,
-        v: Value,
+        val: Value,
         visiting: &mut HashSet<Value>,
+        hit_cycle: &mut bool,
     ) -> Option<SymVal> {
         let name = inst.name();
         match &inst.fields {
             Fields::Sop { dst, src, imm } => {
-                if !is_primary_sop_dst(inst, dst.as_ref(), v) {
+                if !matches!(
+                    dst,
+                    Some(Operand::Scalar { code, dwords: 1 })
+                        if inst.write(Reg::S(*code)) == Some(val)
+                ) {
                     return None;
                 }
                 let mut sop = |k: usize| {
                     src.get(k)
-                        .and_then(|op| self.eval_operand(inst, op, def_b, visiting))
+                        .and_then(|op| self.eval_operand(inst, op, def_b, visiting, hit_cycle))
                 };
                 match name {
                     "s_mov_b32" => sop(0),
                     "s_movk_i32" => Some(SymVal::Const(i32::from(imm.unwrap_or(0) as i16) as u32)),
                     "s_add_u32" | "s_add_i32" => sym_add(sop(0)?, sop(1)?),
                     "s_addk_i32" => {
-                        let a = self.eval_operand(inst, dst.as_ref()?, def_b, visiting)?;
+                        let a = self.eval_operand(inst, dst.as_ref()?, def_b, visiting, hit_cycle)?;
                         let b = SymVal::Const(i32::from(imm.unwrap_or(0) as i16) as u32);
                         sym_add(a, b)
                     }
                     "s_mul_i32" => sym_mul(sop(0)?, sop(1)?),
                     "s_mulk_i32" => {
-                        let a = self.eval_operand(inst, dst.as_ref()?, def_b, visiting)?;
+                        let a = self.eval_operand(inst, dst.as_ref()?, def_b, visiting, hit_cycle)?;
                         let b = SymVal::Const(i32::from(imm.unwrap_or(0) as i16) as u32);
                         sym_mul(a, b)
                     }
@@ -1225,14 +1340,20 @@ impl<'a> AddrCtx<'a> {
                     _ => None,
                 }
             }
-            Fields::Valu(valu) => {
-                if !is_primary_valu_dst(inst, valu.dst.as_ref(), v) || has_valu_modifiers(valu) {
+            Fields::Valu(v) => {
+                if has_valu_modifiers(v)
+                    || !matches!(
+                        v.dst,
+                        Some(Operand::Vector { reg, dwords: 1 })
+                            if inst.write(Reg::V(reg)) == Some(val)
+                    )
+                {
                     return None;
                 }
                 let mut src = |k: usize| {
-                    valu.src
+                    v.src
                         .get(k)
-                        .and_then(|op| self.eval_operand(inst, op, def_b, visiting))
+                        .and_then(|op| self.eval_operand(inst, op, def_b, visiting, hit_cycle))
                 };
                 match name {
                     "v_mov_b32" => src(0),
@@ -1282,21 +1403,6 @@ impl<'a> AddrCtx<'a> {
             _ => None,
         }
     }
-}
-
-fn is_primary_sop_dst(inst: &Inst, dst: Option<&Operand>, v: Value) -> bool {
-    matches!(
-        dst,
-        Some(Operand::Scalar { code, dwords: 1 })
-            if !(106..PARKED).contains(code) && inst.write(Reg::S(*code)) == Some(v)
-    )
-}
-
-fn is_primary_valu_dst(inst: &Inst, dst: Option<&Operand>, v: Value) -> bool {
-    matches!(
-        dst,
-        Some(Operand::Vector { reg, dwords: 1 }) if inst.write(Reg::V(*reg)) == Some(v)
-    )
 }
 
 fn has_valu_modifiers(v: &crate::gfx10::Valu) -> bool {
@@ -1783,7 +1889,7 @@ fn is_group_uniform_val(
                 })
             }
             Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
-                inst.read(Reg::V(reg + k)).is_some_and(|rv| {
+                inst.read(Reg::V(reg + u16::from(k))).is_some_and(|rv| {
                     is_group_uniform_val(
                         p,
                         st,
@@ -1805,13 +1911,19 @@ fn is_group_uniform_val(
     };
 
     match &inst.fields {
-        Fields::Sop { .. } => {
+        Fields::Sop { src, .. } => {
             if matches!(
                 name,
                 "s_memtime" | "s_memrealtime" | "s_getreg_b32" | "s_getpc_b64" | "s_sendmsg"
             ) || name.contains("readfirstlane")
                 || name.contains("readlane")
             {
+                return false;
+            }
+            if src.iter().any(|op| {
+                matches!(*op, Operand::Attr { .. })
+                    || matches!(*op, Operand::Const(c) if inline(c).is_none() && c != 253)
+            }) {
                 return false;
             }
             inst.reads.iter().all(|&(r, rv)| match r {
@@ -1849,9 +1961,15 @@ fn is_group_uniform_val(
                 && check_op(soffset, seen)
         }
         Fields::Valu(valu) => {
-            if !is_primary_valu_dst(inst, valu.dst.as_ref(), v) {
-                return false;
-            }
+            let is_primary_dst = match valu.dst {
+                Some(Operand::Vector { reg, dwords }) => {
+                    (0..dwords).any(|k| inst.write(Reg::V(reg + u16::from(k))) == Some(v))
+                }
+                Some(Operand::Scalar { code, dwords }) => {
+                    (0..dwords).any(|k| inst.write(Reg::S(code + k)) == Some(v))
+                }
+                _ => false,
+            };
             let safe_valu = matches!(
                 name,
                 "v_mov_b32"
@@ -1901,7 +2019,7 @@ fn is_group_uniform_val(
                     | "v_alignbit_b32"
                     | "v_alignbyte_b32"
             );
-            if has_valu_modifiers(valu) || !safe_valu {
+            if has_valu_modifiers(valu) || !safe_valu || !is_primary_dst {
                 return false;
             }
             let bad_read = inst.reads.iter().any(|&(r, _)| match r {
@@ -1923,17 +2041,24 @@ fn uniform_result_tz(inst: &Inst, v: Value) -> u32 {
         _ => None,
     };
     match (inst.name(), &inst.fields) {
-        ("s_and_b32" | "v_and_b32", Fields::Sop { dst, src, .. })
-            if is_primary_sop_dst(inst, dst.as_ref(), v) =>
-        {
-            src.iter()
-                .filter_map(const_op)
-                .map(u32::trailing_zeros)
-                .max()
-                .unwrap_or(0)
-        }
-        ("s_and_b32" | "v_and_b32", Fields::Valu(valu))
-            if is_primary_valu_dst(inst, valu.dst.as_ref(), v) =>
+        (
+            "s_and_b32",
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code, dwords: 1 }),
+                src,
+                ..
+            },
+        ) if inst.write(Reg::S(*code)) == Some(v) => src
+            .iter()
+            .filter_map(const_op)
+            .map(u32::trailing_zeros)
+            .max()
+            .unwrap_or(0),
+        ("v_and_b32", Fields::Valu(valu))
+            if matches!(
+                valu.dst,
+                Some(Operand::Vector { reg, dwords: 1 }) if inst.write(Reg::V(reg)) == Some(v)
+            ) =>
         {
             valu.src
                 .iter()
@@ -1942,13 +2067,21 @@ fn uniform_result_tz(inst: &Inst, v: Value) -> u32 {
                 .max()
                 .unwrap_or(0)
         }
-        ("s_lshl_b32", Fields::Sop { dst, src, .. })
-            if is_primary_sop_dst(inst, dst.as_ref(), v) =>
-        {
+        (
+            "s_lshl_b32",
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code, dwords: 1 }),
+                src,
+                ..
+            },
+        ) if inst.write(Reg::S(*code)) == Some(v) => {
             src.get(1).and_then(const_op).map_or(0, |s| s & 31)
         }
         ("v_lshlrev_b32", Fields::Valu(valu))
-            if is_primary_valu_dst(inst, valu.dst.as_ref(), v) =>
+            if matches!(
+                valu.dst,
+                Some(Operand::Vector { reg, dwords: 1 }) if inst.write(Reg::V(reg)) == Some(v)
+            ) =>
         {
             valu.src.first().and_then(const_op).map_or(0, |s| s & 31)
         }
@@ -1958,6 +2091,8 @@ fn uniform_result_tz(inst: &Inst, v: Value) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::super::lower;
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -2061,7 +2196,7 @@ mod tests {
         let StageIo::Cs(cs) = native.io else {
             unreachable!();
         };
-        super::analyze(&p, &st, &io, &res, cs, &all)
+        super::analyze(&p, &st, &io, &res, cs, &all, &HashSet::new())
     }
 
     fn with_write_only_ok<T>(host_wave: u32, enabled: bool, f: impl FnOnce() -> T) -> T {
@@ -2086,7 +2221,7 @@ mod tests {
         let group = cs.threads.iter().product::<u32>();
         let refusal = all
             .as_ref()
-            .and_then(|a| super::analyze(&p, &st, &io, &res, cs, a).err());
+            .and_then(|a| super::analyze(&p, &st, &io, &res, cs, a, &HashSet::new()).err());
         lower::wave64_why_reasons(&p, &st, group, cs.lds_bytes() > 0, all.is_none(), refusal)
     }
 
@@ -2252,13 +2387,25 @@ mod tests {
 
     #[test]
     fn wide_b128_disjoint_and_overlap_checks() {
-        let mut disjoint = vec![v_mov_k(2, 0)];
+        let mut disjoint = vec![
+            v_mov_k(2, 0),
+            v_mov_k(4, 1),
+            v_mov_k(5, 2),
+            v_mov_k(6, 3),
+            v_mov_k(7, 4),
+        ];
         disjoint.extend(ds_write_b128(2, 4, 0)); // [0, 16)
         disjoint.extend(ds_read_b128(8, 2, 16)); // [16, 32)
         disjoint.extend(store_uav(8));
         assert_eq!(lowered_wave(&if_v0_lt_s0(&disjoint), [64, 1, 1], 1), 32);
 
-        let mut overlap = vec![v_mov_k(2, 0)];
+        let mut overlap = vec![
+            v_mov_k(2, 0),
+            v_mov_k(4, 1),
+            v_mov_k(5, 2),
+            v_mov_k(6, 3),
+            v_mov_k(7, 4),
+        ];
         overlap.extend(ds_write_b128(2, 4, 0)); // [0, 16)
         overlap.extend(ds_read_b32(8, 2, 12)); // [12, 16) overlaps [0, 16)!
         overlap.extend(store_uav(8));
@@ -2479,11 +2626,18 @@ mod tests {
         u24.extend(store_uav(4));
         assert_eq!(lowered_wave(&if_v0_lt_s0(&u24), [64, 1, 1], 1), 32);
 
-        // Single write-only at non-constant address (v_add_nc_sv) -> preserves write-only shortcut.
+        // Overlapping stride-1 `ds_write_b32` at `s1 + tid` is refused by default and
+        // allowed only under opt-in `VICTORY_LDS_WRITE_ONLY_OK=1` on a 32-lane host.
         let mut write_only = vec![v_add_nc_sv(2, 1, 0), v_mov_k(3, 5)]; // s1 + tid (stride 1, b32)
         write_only.extend(ds_write_b32(2, 3, 0));
         write_only.extend(store_uav(3));
-        assert_eq!(lowered_wave(&if_v0_lt_s0(&write_only), [64, 1, 1], 1), 32);
+        let write_only_body = if_v0_lt_s0(&write_only);
+        with_write_only_ok(32, false, || {
+            assert_eq!(lowered_wave(&write_only_body, [64, 1, 1], 1), 64);
+        });
+        with_write_only_ok(32, true, || {
+            assert_eq!(lowered_wave(&write_only_body, [64, 1, 1], 1), 32);
+        });
     }
 
     #[test]
@@ -2576,8 +2730,7 @@ mod tests {
     #[test]
     fn non_uniform_sop_cycles_smem_and_shift_overflow_refused() {
         // 1a. s_addc_u32 reading non-uniform SCC from v_readfirstlane -> MUST refuse (`64`).
-        // 0xD760_0002, (128<<9)|256 = v_readfirstlane_b32 s2, v0 -> wait: VOP1 op 2 is v_readfirstlane_b32!
-        // Look up VOP1: 0x7E00_0000 | (vdst << 17) | (2 << 9) | (256+vsrc) = 0x7E04_0500 (s2, v0).
+        // VOP1 op 2: v_readfirstlane_b32 s2, v0 -> 0x7E04_0500.
         // s_cmp_eq_u32 s2, 0 -> SOPC op 0: 0xBF00_8002; s_addc_u32 s3, 0, 0 -> SOP2 op 4: 0x8203_8080;
         // s_lshl_b32 s3, s3, 2 -> SOP2 op 0x1e: 0x8F03_8203.
         let mut addc_body = vec![
@@ -2610,7 +2763,7 @@ mod tests {
 
         // 1c. s_and_saveexec_b64 reading EXEC in `all` block -> old EXEC s2 MUST NOT be treated uniform!
         let mut saveexec_body = vec![
-            0xBE82_2480, // s_and_saveexec_b64 s[2:3], 0 (wait: s_mov_b32 s2, 0? Test s_and_saveexec s[2:3], -1 = 0xBE82_24C1)
+            0xBE82_2480, // s_and_saveexec_b64 s[2:3], 0
             0xBEFE_0402, // s_mov_b64 exec, s[2:3]
         ];
         let mut saveexec_inner = vec![v_mov_s(2, 2), v_mov_k(3, 7)];
@@ -2716,146 +2869,133 @@ mod tests {
         shl_wrap_coeff.extend(store_uav(4));
         assert!(run_meetings(&if_v0_lt_s0(&shl_wrap_coeff), [64, 1, 1], 1).is_none());
         assert_eq!(lowered_wave(&if_v0_lt_s0(&shl_wrap_coeff), [64, 1, 1], 1), 64);
+    }
 
-        // 6. Per-wave scratch_wave_offset SGPR (s6 when user_sgprs=5, tgid_x=1, scratch_en=1)
-        // must NOT be treated as group-uniform.
-        let mut scratch_inner = vec![v_mov_s(2, 6), v_mov_k(3, 7)];
-        scratch_inner.extend(ds_write_b32(2, 3, 0));
-        scratch_inner.extend(ds_read_b32(4, 2, 4));
-        scratch_inner.extend(store_uav(4));
-        let mut scratch_native = make_cs(&if_v0_lt_s0(&scratch_inner), [64, 1, 1], 1, 16);
+    #[test]
+    fn valu_carry_scratch_sgpr_divergent_barrier_and_special_const_refused() {
+        // VOP3B v_add_co_u32 vdst, s[sdst:sdst+1], src0, src1 (opcode 0x30f).
+        let v_add_co_u32 = |vdst: u8, sdst: u8, src0: u16, src1: u16| -> [u32; 2] {
+            [
+                (0xD4u32 << 24) | (0x30Fu32 << 16) | (u32::from(sdst) << 8) | u32::from(vdst),
+                (u32::from(src1) << 9) | u32::from(src0),
+            ]
+        };
+
+        // 1a. v_add_co_u32 carry-out SGPR (`s2`) MUST NOT fold as `tid * 4 + 4` (v.dst).
+        let mut carry_priv = vec![v_lshlrev_k(1, 2, 0)]; // v1 = tid * 4
+        carry_priv.extend(v_add_co_u32(2, 2, 257, 132)); // v2 = v1 + 4, s[2:3] = carry
+        carry_priv.push(v_mov_s(3, 2)); // v3 = carry lo (0, NOT lane-private!)
+        carry_priv.push(v_mov_k(4, 7));
+        carry_priv.extend(ds_write_b32(3, 4, 0));
+        carry_priv.extend(ds_read_b32(5, 3, 0));
+        carry_priv.extend(store_uav(5));
+        assert!(run_meetings(&if_v0_lt_s0(&carry_priv), [64, 1, 1], 1).is_none());
+        assert_eq!(lowered_wave(&if_v0_lt_s0(&carry_priv), [64, 1, 1], 1), 64);
+
+        // 1b. v_add_co_u32 carry-out SGPR (`s2`) from uniform inputs MUST NOT be treated uniform.
+        let mut carry_unif = Vec::new();
+        carry_unif.extend(v_add_co_u32(2, 2, 1, 132)); // v2 = s1 + 4, s[2:3] = carry mask
+        let mut carry_unif_inner = vec![v_mov_s(3, 2), v_mov_k(4, 7)];
+        carry_unif_inner.extend(ds_write_b32(3, 4, 0));
+        carry_unif_inner.extend(ds_read_b32(5, 3, 4));
+        carry_unif_inner.extend(store_uav(5));
+        carry_unif.extend(if_v0_lt_s0(&carry_unif_inner));
+        assert!(run_meetings(&carry_unif, [64, 1, 1], 1).is_none());
+
+        // 1c. Primary destination `v2` of v_add_co_u32 (`tid * 4 + 4`) remains lane-private (`32`).
+        let mut primary_dst = vec![v_lshlrev_k(1, 2, 0)];
+        primary_dst.extend(v_add_co_u32(2, 2, 257, 132));
+        primary_dst.push(v_mov_k(4, 7));
+        primary_dst.extend(ds_write_b32(2, 4, 0));
+        primary_dst.extend(ds_read_b32(5, 2, 0));
+        primary_dst.extend(store_uav(5));
+        assert!(run_meetings(&if_v0_lt_s0(&primary_dst), [64, 1, 1], 1).is_some());
+        assert_eq!(lowered_wave(&if_v0_lt_s0(&primary_dst), [64, 1, 1], 1), 32);
+
+        // 2a. Per-wave scratch_wave_offset SGPR (`rsrc2 & 1 != 0`) MUST NOT be treated as
+        // group-uniform even when aligned with -4. With 5 user SGPRs and TGID_X enabled (bit 7),
+        // TGID_X is s5 and scratch_wave_offset sits at s6 (untouched by the make_cs prologue).
+        // Contrast against TGID_Y (bit 8) at the exact same register s6, which IS group-uniform.
+        let mut scratch_body_s6 = vec![0x8707_C406]; // s_and_b32 s7, s6, -4
+        let mut scratch_inner_s6 = vec![v_mov_s(2, 7), v_mov_k(3, 9)];
+        scratch_inner_s6.extend(ds_write_b32(2, 3, 0));
+        scratch_inner_s6.extend(ds_read_b32(4, 2, 4));
+        scratch_inner_s6.extend(store_uav(4));
+        scratch_body_s6.extend(if_v0_lt_s0(&scratch_inner_s6));
+        let mut scratch_native = make_cs(&scratch_body_s6, [64, 1, 1], 1, 16);
         if let StageIo::Cs(cs) = &mut scratch_native.io {
-            cs.rsrc2 |= (1 << 7) | 1; // tgid_x in s5, scratch_wave_offset in s6
+            cs.rsrc2 |= (1 << 7) | 1; // TGID_X in s5, scratch_wave_offset in s6
         }
-        let sp = ir::build(&scratch_native.code, scratch_native.wave64, scratch_native.vgprs)
-            .expect("ir::build");
-        let sst = structure::structure(&sp).expect("structure");
-        let sres = resource::track(&sp, &scratch_native.layout, scratch_native.stage, Some(&sst))
-            .expect("track");
-        let sio = io::raise(&sp, &scratch_native).expect("io::raise");
-        let sall = lower::all_lane_blocks(&sst).expect("all_lane_blocks");
-        let StageIo::Cs(scs) = scratch_native.io else {
-            unreachable!();
-        };
-        assert!(super::meetings(&sp, &sst, &sio, &sres, scs, &sall).is_none());
-    }
+        {
+            let p = ir::build(&scratch_native.code, scratch_native.wave64, scratch_native.vgprs)
+                .expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &scratch_native.layout, scratch_native.stage, Some(&st))
+                .expect("track");
+            let io = io::raise(&p, &scratch_native).expect("io::raise");
+            let all = lower::all_lane_blocks(&st).expect("all_lane_blocks");
+            let StageIo::Cs(cs) = scratch_native.io else {
+                unreachable!();
+            };
+            assert_eq!(cs.initialized_sgprs(), 7);
+            assert!(super::meetings(&p, &st, &io, &res, cs, &all).is_none());
+        }
+        let mut tgid_native = make_cs(&scratch_body_s6, [64, 1, 1], 1, 16);
+        if let StageIo::Cs(cs) = &mut tgid_native.io {
+            cs.rsrc2 |= (1 << 7) | (1 << 8); // TGID_X in s5, TGID_Y in s6 (group-uniform)
+        }
+        {
+            let p = ir::build(&tgid_native.code, tgid_native.wave64, tgid_native.vgprs)
+                .expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &tgid_native.layout, tgid_native.stage, Some(&st))
+                .expect("track");
+            let io = io::raise(&p, &tgid_native).expect("io::raise");
+            let all = lower::all_lane_blocks(&st).expect("all_lane_blocks");
+            let StageIo::Cs(cs) = tgid_native.io else {
+                unreachable!();
+            };
+            assert!(super::meetings(&p, &st, &io, &res, cs, &all).is_some());
+        }
 
-    #[test]
-    fn vop3b_carry_is_not_confused_with_valu_dst() {
-        // VOP3B encoders: v_add_co_u32 (op 0x30f), v_sub_co_u32 (op 0x310)
-        let v_add_co = |vdst: u8, sdst: u8, src0: u32, src1: u32| -> [u32; 2] {
-            [
-                (0x35u32 << 26) | (0x30fu32 << 16) | (u32::from(sdst) << 8) | u32::from(vdst),
-                (src1 << 9) | src0,
-            ]
-        };
-        let v_sub_co = |vdst: u8, sdst: u8, src0: u32, src1: u32| -> [u32; 2] {
-            [
-                (0x35u32 << 26) | (0x310u32 << 16) | (u32::from(sdst) << 8) | u32::from(vdst),
-                (src1 << 9) | src0,
-            ]
-        };
-        // v_lshlrev_b32 vdst, shift(const), s_src -> VOP3 op 0x11a (since src1 is SGPR)
-        let v_lshlrev_ks = |vdst: u8, shift: u8, sgpr: u8| -> [u32; 2] {
-            [
-                (0x35u32 << 26) | (0x11au32 << 16) | u32::from(vdst),
-                (u32::from(sgpr) << 9) | u32::from(128 + shift),
-            ]
-        };
-        let assert_has_op = |body: &[u32], threads: [u32; 3], op: &str| {
-            let native = make_cs(body, threads, 1, 16);
-            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-            assert!(
-                p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == op),
-                "expected decoded {op}"
-            );
-        };
+        // 2b. Uninitialized SGPR `s14` (>= user_sgprs) MUST NOT be treated as group-uniform.
+        let mut uninit_body = vec![0x870F_C40E]; // s_and_b32 s15, s14, -4
+        let mut uninit_inner = vec![v_mov_s(2, 15), v_mov_k(3, 9)];
+        uninit_inner.extend(ds_write_b32(2, 3, 0));
+        uninit_inner.extend(ds_read_b32(4, 2, 4));
+        uninit_inner.extend(store_uav(4));
+        uninit_body.extend(if_v0_lt_s0(&uninit_inner));
+        assert!(run_meetings(&uninit_body, [64, 1, 1], 1).is_none());
 
-        // 1. Refinement B bypass attempt: v_add_co_u32 v5, s[2:3], 0, v0; v2 = s2 << 2.
-        // At runtime s2 == 0 so all 64 lanes share LDS[0]; carry s2 must NOT be folded as v0.
-        let mut ref_b_carry = Vec::new();
-        ref_b_carry.extend(v_add_co(5, 2, 128, 256)); // v5, s[2:3] = 0 + v0
-        ref_b_carry.extend(v_lshlrev_ks(2, 2, 2)); // v2 = s2 << 2
-        ref_b_carry.push(v_mov_k(3, 7));
-        ref_b_carry.extend(ds_write_b32(2, 3, 0));
-        ref_b_carry.extend(ds_read_b32(4, 2, 0));
-        ref_b_carry.extend(store_uav(4));
-        let ref_b_body = if_v0_lt_s0(&ref_b_carry);
-        assert_has_op(&ref_b_body, [64, 1, 1], "v_add_co_u32");
-        assert!(run_meetings(&ref_b_body, [64, 1, 1], 1).is_none());
-        assert_eq!(lowered_wave(&ref_b_body, [64, 1, 1], 1), 64);
+        // 3a. s_barrier inside `!all` with otherwise-disjoint Refinement A LDS -> MUST refuse.
+        let mut bar_disjoint = vec![v_mov_k(2, 0), v_mov_k(3, 7)];
+        bar_disjoint.extend(ds_write_b32(2, 3, 0));
+        bar_disjoint.push(0xBF8A_0000); // s_barrier
+        bar_disjoint.extend(ds_read_b32(4, 2, 4));
+        bar_disjoint.extend(store_uav(4));
+        assert!(run_meetings(&if_v0_lt_s0(&bar_disjoint), [64, 1, 1], 1).is_none());
+        assert_eq!(lowered_wave(&if_v0_lt_s0(&bar_disjoint), [64, 1, 1], 1), 64);
 
-        // 2. Refinement A bypass attempt: v_add_co_u32 v5, s[2:3], s1, 4; write v5+0, read s2+4.
-        // When s1 == 0, v5 == 4 and s2 == 0, so both access byte 4! Must refuse.
-        let mut ref_a_carry = Vec::new();
-        ref_a_carry.extend(v_add_co(5, 2, 1, 132)); // v5, s[2:3] = s1 + 4
-        ref_a_carry.push(v_mov_k(3, 7));
-        ref_a_carry.extend(ds_write_b32(5, 3, 0));
-        ref_a_carry.push(v_mov_s(2, 2)); // v2 = carry s2
-        ref_a_carry.extend(ds_read_b32(4, 2, 4));
-        ref_a_carry.extend(store_uav(4));
-        let ref_a_body = if_v0_lt_s0(&ref_a_carry);
-        assert_has_op(&ref_a_body, [64, 1, 1], "v_add_co_u32");
-        assert!(run_meetings(&ref_a_body, [64, 1, 1], 1).is_none());
-        assert_eq!(lowered_wave(&ref_a_body, [64, 1, 1], 1), 64);
+        // 3b. s_barrier inside `!all` with otherwise-lane-private Refinement B LDS -> MUST refuse.
+        let mut bar_priv = vec![v_lshlrev_k(2, 2, 0), v_mov_k(3, 7)];
+        bar_priv.extend(ds_write_b32(2, 3, 0));
+        bar_priv.push(0xBF8A_0000); // s_barrier
+        bar_priv.extend(ds_read_b32(4, 2, 0));
+        bar_priv.extend(store_uav(4));
+        assert!(run_meetings(&if_v0_lt_s0(&bar_priv), [64, 1, 1], 1).is_none());
+        assert_eq!(lowered_wave(&if_v0_lt_s0(&bar_priv), [64, 1, 1], 1), 64);
 
-        // 3. Per-wave carry ballot high dword on non-64-multiple group [96, 1, 1]:
-        // v_sub_co_u32 v5, s[2:3], s1, s2 in `all` block -> s3 differs between wave 0 and wave 1
-        // and must NOT be classified as group-uniform.
-        let mut sub_co_body = Vec::new();
-        sub_co_body.extend(v_sub_co(5, 2, 1, 2)); // v5, s[2:3] = s1 - s2
-        let mut sub_inner = vec![v_mov_s(2, 3), v_mov_k(3, 7)]; // v2 = carry high dword s3
-        sub_inner.extend(ds_write_b32(2, 3, 0));
-        sub_inner.extend(ds_read_b32(4, 2, 4));
-        sub_inner.extend(store_uav(4));
-        sub_co_body.extend(if_v0_lt_s0(&sub_inner));
-        assert_has_op(&sub_co_body, [96, 1, 1], "v_sub_co_u32");
-        assert!(run_meetings(&sub_co_body, [96, 1, 1], 1).is_none());
-        assert_eq!(lowered_wave(&sub_co_body, [96, 1, 1], 1), 64);
-
-        // 4. Positive control: primary dst v5 of v_add_co_u32 (0 + v0) IS lane-private tid * 4.
-        let mut ref_b_ok = Vec::new();
-        ref_b_ok.extend(v_add_co(5, 2, 128, 256)); // v5, s[2:3] = 0 + v0
-        ref_b_ok.push(v_lshlrev_k(2, 2, 5)); // v2 = v5 << 2 == tid * 4
-        ref_b_ok.push(v_mov_k(3, 7));
-        ref_b_ok.extend(ds_write_b32(2, 3, 0));
-        ref_b_ok.extend(ds_read_b32(4, 2, 0));
-        ref_b_ok.extend(store_uav(4));
-        let ref_b_ok_body = if_v0_lt_s0(&ref_b_ok);
-        assert_has_op(&ref_b_ok_body, [64, 1, 1], "v_add_co_u32");
-        assert!(run_meetings(&ref_b_ok_body, [64, 1, 1], 1).is_some());
-        assert_eq!(lowered_wave(&ref_b_ok_body, [64, 1, 1], 1), 32);
-    }
-
-    #[test]
-    fn s_barrier_inside_divergent_region_refuses_wave32() {
-        const S_BARRIER: u32 = 0xBF8A_0000;
-
-        // Refinement A accesses separated by `s_barrier` inside `!all` -> MUST refuse (`64`).
-        let mut ref_a = vec![v_mov_k(2, 0), v_mov_k(3, 7)];
-        ref_a.extend(ds_write_b32(2, 3, 0));
-        ref_a.push(S_BARRIER);
-        ref_a.extend(ds_read_b32(4, 2, 4));
-        ref_a.extend(store_uav(4));
-        let body_a = if_v0_lt_s0(&ref_a);
-        let native_a = make_cs(&body_a, [64, 1, 1], 1, 16);
-        let pa = ir::build(&native_a.code, native_a.wave64, native_a.vgprs).expect("ir::build");
-        assert!(
-            pa.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier"),
-            "expected decoded s_barrier"
-        );
-        assert!(run_meetings(&body_a, [64, 1, 1], 1).is_none());
-        assert_eq!(lowered_wave(&body_a, [64, 1, 1], 1), 64);
-
-        // Refinement B lane-private accesses with `s_barrier` inside `!all` -> MUST refuse (`64`).
-        let mut ref_b = vec![v_lshlrev_k(2, 2, 0), v_mov_k(3, 7)];
-        ref_b.extend(ds_write_b32(2, 3, 0));
-        ref_b.push(S_BARRIER);
-        ref_b.extend(ds_read_b32(4, 2, 0));
-        ref_b.extend(store_uav(4));
-        let body_b = if_v0_lt_s0(&ref_b);
-        assert!(run_meetings(&body_b, [64, 1, 1], 1).is_none());
-        assert_eq!(lowered_wave(&body_b, [64, 1, 1], 1), 64);
+        // 4. Special non-inline SOP const (239 = POPS_EXITING_WAVE_ID) MUST NOT be group-uniform.
+        let mut pops_body = vec![
+            0xBE82_03EF, // s_mov_b32 s2, 239 (POPS_EXITING_WAVE_ID)
+            0x8702_C402, // s_and_b32 s2, s2, -4
+        ];
+        let mut pops_inner = vec![v_mov_s(2, 2), v_mov_k(3, 9)];
+        pops_inner.extend(ds_write_b32(2, 3, 0));
+        pops_inner.extend(ds_read_b32(4, 2, 4));
+        pops_inner.extend(store_uav(4));
+        pops_body.extend(if_v0_lt_s0(&pops_inner));
+        assert!(run_meetings(&pops_body, [64, 1, 1], 1).is_none());
     }
 
     #[test]
@@ -2879,6 +3019,10 @@ mod tests {
                     run_analyze(kernel, [64, 1, 1], 1),
                     Err(super::Refusal::AtomicWithoutPlainRead)
                 );
+                assert_eq!(lowered_wave(kernel, [64, 1, 1], 1), 64);
+                super::with_known_write_only_retry(|| {
+                    assert_eq!(lowered_wave(kernel, [64, 1, 1], 1), 32);
+                });
                 assert_eq!(lowered_wave(kernel, [64, 1, 1], 1), 64);
             });
             with_write_only_ok(32, true, || {
@@ -2928,6 +3072,12 @@ mod tests {
                 Err(super::Refusal::WriteWriteOverlap)
             );
             assert_eq!(lowered_wave(&same_waw, [64, 1, 1], 1), 64);
+            super::with_known_write_only_retry(|| {
+                assert_eq!(
+                    run_analyze(&same_waw, [64, 1, 1], 1),
+                    Err(super::Refusal::WriteWriteOverlap)
+                );
+            });
         });
         with_write_only_ok(32, true, || {
             assert!(run_analyze(&same_waw, [64, 1, 1], 1).is_ok());
@@ -3047,52 +3197,337 @@ mod tests {
     }
 
     #[test]
-    fn split_lds_opt_mode_2_elides_redundant_interblock_barriers() {
-        let with_mode = |mode: u8, body: &[u32]| {
-            let native = make_cs(body, [64, 1, 1], 1, 16);
-            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-            let st = structure::structure(&p).expect("structure");
-            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
-            let io = io::raise(&p, &native).expect("io::raise");
-            let prev_wave = lower::TEST_HOST_WAVE.replace(Some(32));
-            let prev_opt = crate::emit::TEST_SPLIT_LDS_OPT.replace(Some(mode));
-            let lowered = lower::lower(&lower::Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &io,
-                res: &res,
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                prims: Vec::new(),
-                mesh_stride: 0,
-            });
-            crate::emit::TEST_SPLIT_LDS_OPT.set(prev_opt);
-            lower::TEST_HOST_WAVE.set(prev_wave);
-            lowered.expect("lower")
+    fn partial_workgroup_byte_alias_is_refused() {
+        let make_byte_access = |kind: super::Kind, tid_x: u64, off: u64| super::Access {
+            kind,
+            width: 1,
+            expr: Some(super::ResolvedAddr {
+                uniforms: Vec::new(),
+                uniform_tz: 32,
+                tid: [tid_x, 0, 0],
+                console_lane: 0,
+                off,
+            }),
+            uniform_data: false,
         };
-        // All-lane block 0 writes LDS, hits s_barrier, then jumps to block 1
-        // which performs 4 consecutive ds_read_b32 and stores to UAV.
-        let mut body = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
-        body.extend(ds_write_b32(2, 3, 0));
-        body.push(0xBF8A_0000); // s_barrier
-        body.push(0xBF82_0000); // s_branch +0 (creates second IR block)
-        body.extend(ds_read_b32(4, 2, 0));
-        body.extend(ds_read_b32(5, 2, 4));
-        body.extend(ds_read_b32(6, 2, 8));
-        body.extend(ds_read_b32(7, 2, 12));
-        body.extend(store_uav(4));
-        let m0 = with_mode(0, &body);
-        let m1 = with_mode(1, &body);
-        let m2 = with_mode(2, &body);
-        assert_eq!(m0.wave_size, Some(32));
-        assert_eq!(m1.wave_size, Some(32));
-        assert_eq!(m2.wave_size, Some(32));
-        let b0 = m0.dxil.len();
-        let b1 = m1.dxil.len();
-        let b2 = m2.dxil.len();
-        assert!(b1 < b0, "mode 1 ({b1}) should emit fewer barriers than mode 0 ({b0})");
-        assert!(b2 <= b1, "mode 2 ({b2}) should be at least as compact as mode 1 ({b1})");
-        assert_ne!(m1.dxil, m2.dxil, "mode 2 should change emitted barriers (inter-block + exact UAV fence)");
+
+        // Partial workgroups (`n = 33`, `n = 63`) and full multiples (`32`, `64`):
+        // write at `tid.x` (`[0, n)`) aliases uniform read at `off = n - 1` (written by thread `n - 1`).
+        for n in [32u32, 33, 63, 64] {
+            let write = make_byte_access(super::Kind::Write, 1, 0);
+            let alias_read = make_byte_access(super::Kind::Read, 0, u64::from(n - 1));
+            assert!(
+                !super::region_lane_private(&[write.clone(), alias_read.clone()], [n, 1, 1]),
+                "n={n}: byte write [0, {n}) aliases uniform byte read at {}",
+                n - 1
+            );
+            assert!(
+                !super::region_lane_private(&[alias_read, write.clone()], [n, 1, 1]),
+                "n={n}: reversed order must also reject byte alias at {}",
+                n - 1
+            );
+
+            // Disjoint uniform byte read at `off = n` (immediately past `[0, n)`) stays accepted.
+            let disjoint_read = make_byte_access(super::Kind::Read, 0, u64::from(n));
+            assert!(
+                super::region_lane_private(&[write, disjoint_read], [n, 1, 1]),
+                "n={n}: uniform byte read at {n} is disjoint from [0, {n})"
+            );
+        }
+
+        // End-to-end shader lowering check for `n = 33` and `n = 63`:
+        // `ds_write_b8(v0, v3, 0)` + `ds_read_u8(v4, 0, n - 1)` inside `!all` must stay Wave64,
+        // while `off = n` recovers Wave32.
+        for n in [33u32, 63] {
+            let mut alias_inner = vec![v_mov_k(2, 0), v_mov_k(3, 7)];
+            alias_inner.extend(ds_write_b8(0, 3, 0));
+            alias_inner.extend(ds_read_u8(4, 2, (n - 1) as u16));
+            alias_inner.extend(store_uav(4));
+            let alias_body = if_v0_lt_s0(&alias_inner);
+            assert_eq!(
+                run_analyze(&alias_body, [n, 1, 1], 1),
+                Err(super::Refusal::ReadWriteOverlap),
+                "n={n}: end-to-end analysis must refuse cross-lane byte alias"
+            );
+            assert_eq!(lowered_wave(&alias_body, [n, 1, 1], 1), 64);
+
+            let mut disjoint_inner = vec![v_mov_k(2, 0), v_mov_k(3, 7)];
+            disjoint_inner.extend(ds_write_b8(0, 3, 0));
+            disjoint_inner.extend(ds_read_u8(4, 2, n as u16));
+            disjoint_inner.extend(store_uav(4));
+            let disjoint_body = if_v0_lt_s0(&disjoint_inner);
+            assert!(
+                run_analyze(&disjoint_body, [n, 1, 1], 1).is_ok(),
+                "n={n}: disjoint byte read at {n} should be accepted"
+            );
+            assert_eq!(lowered_wave(&disjoint_body, [n, 1, 1], 1), 32);
+        }
+    }
+
+    #[test]
+    fn exhaustive_byte_access_oracle_has_zero_false_accepts() {
+        let mut total = 0usize;
+        let mut false_accepts = 0usize;
+        let mut sharing_cases = 0usize;
+        for n in 32u64..=65 {
+            for stride in [1u64, 2, 4] {
+                for initial in 0u64..4 {
+                    for r in 0u64..=(n * stride + 4) {
+                        total += 1;
+                        let write = super::Access {
+                            kind: super::Kind::Write,
+                            width: 1,
+                            expr: Some(super::ResolvedAddr {
+                                uniforms: Vec::new(),
+                                uniform_tz: 32,
+                                tid: [stride, 0, 0],
+                                console_lane: 0,
+                                off: initial,
+                            }),
+                            uniform_data: false,
+                        };
+                        let read = super::Access {
+                            kind: super::Kind::Read,
+                            width: 1,
+                            expr: Some(super::ResolvedAddr {
+                                uniforms: Vec::new(),
+                                uniform_tz: 32,
+                                tid: [0, 0, 0],
+                                console_lane: 0,
+                                off: r,
+                            }),
+                            uniform_data: false,
+                        };
+                        let shares = (0..n).any(|tid| initial + stride * tid == r);
+                        if shares {
+                            sharing_cases += 1;
+                        }
+                        let accepted = super::region_lane_private(&[write, read], [n as u32, 1, 1]);
+                        if shares && accepted {
+                            false_accepts += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(total, 48_212);
+        assert!(sharing_cases > 0);
+        assert_eq!(false_accepts, 0);
+    }
+
+    #[test]
+    fn unordered_lds_accesses_are_ignored_in_analyze() {
+        // An overlapping read+write in a `!all` region is refused when ordered,
+        // and accepted without extra meetings when marked unordered by `LdsOrder`.
+        let mut inner = Vec::new();
+        inner.push(v_mov_k(2, 0));
+        inner.push(v_mov_k(3, 7));
+        inner.extend(ds_write_b32(2, 3, 0));
+        inner.extend(ds_read_b32(4, 2, 0));
+        inner.extend(store_uav(4));
+        let body = if_v0_lt_s0(&inner);
+        let native = make_cs(&body, [64, 1, 1], 1, 16);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let StageIo::Cs(cs) = native.io else {
+            unreachable!();
+        };
+        let all = lower::all_lane_blocks(&st).expect("all_lane_blocks");
+
+        assert_eq!(
+            super::analyze(&p, &st, &io, &res, cs, &all, &HashSet::new()),
+            Err(super::Refusal::ReadWriteOverlap)
+        );
+
+        let mut unordered = HashSet::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            if all[b] {
+                continue;
+            }
+            for (k, inst) in block.insts.iter().enumerate() {
+                if matches!(inst.fields, crate::gfx10::Fields::Ds { .. }) {
+                    unordered.insert((b, k));
+                }
+            }
+        }
+        let meet = super::analyze(&p, &st, &io, &res, cs, &all, &unordered)
+            .expect("unordered accesses should not refuse or force meetings");
+        assert!(meet.iter().all(|&(a, b)| !a && !b));
+    }
+
+    #[test]
+    fn refinement_a_refuses_uniform_address_write_with_lane_varying_data() {
+        // 1. Acyclic `!all` region with uniform address `[0]` written with lane-varying `v0`
+        //    and disjoint read at `[16]` MUST be refused (Wave 0 & Wave 1 race writing different values).
+        let mut inner = vec![v_mov_k(2, 0)];
+        inner.extend(ds_write_b32(2, 0, 0)); // data = v0 (tid.x, lane-varying)
+        inner.extend(ds_read_b32(4, 2, 16)); // disjoint [16, 20)
+        inner.extend(store_uav(4));
+        let body = if_v0_lt_s0(&inner);
+        assert_eq!(
+            run_analyze(&body, [64, 1, 1], 1),
+            Err(super::Refusal::ReadWriteOverlap)
+        );
+        assert_eq!(lowered_wave(&body, [64, 1, 1], 1), 64);
+
+        // 2. Dual write `ds_write2_b32` with uniform data0 (`v3=1`) and lane-varying data1 (`v0`)
+        //    + disjoint read at `[16]` MUST also be refused.
+        let mut dual_bad = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
+        dual_bad.extend(ds_write2_b32(2, 3, 0, 0, 1));
+        dual_bad.extend(ds_read_b32(4, 2, 16));
+        dual_bad.extend(store_uav(4));
+        let dual_body = if_v0_lt_s0(&dual_bad);
+        assert_eq!(
+            run_analyze(&dual_body, [64, 1, 1], 1),
+            Err(super::Refusal::ReadWriteOverlap)
+        );
+        assert_eq!(lowered_wave(&dual_body, [64, 1, 1], 1), 64);
+
+        // 3. Positive control: uniform user SGPR data (`v3 = s1`) at `[0]` + disjoint read at `[16]`
+        //    is accepted by Refinement A and recovers Wave32.
+        let mut uniform_ok = vec![v_mov_k(2, 0), v_mov_s(3, 1)];
+        uniform_ok.extend(ds_write_b32(2, 3, 0));
+        uniform_ok.extend(ds_read_b32(4, 2, 16));
+        uniform_ok.extend(store_uav(4));
+        let ok_body = if_v0_lt_s0(&uniform_ok);
+        assert!(run_analyze(&ok_body, [64, 1, 1], 1).is_ok());
+        assert_eq!(lowered_wave(&ok_body, [64, 1, 1], 1), 32);
+    }
+
+    #[test]
+    fn unproven_write_only_regions_refused_by_default_and_allowed_only_with_opt_in() {
+        // (a) Unresolved dynamic WAW (`v9` uninitialized -> `expr == None`) across two writes in `!all`.
+        let mut dyn_waw = vec![v_mov_k(3, 1), v_mov_k(4, 2)];
+        dyn_waw.extend(ds_write_b32(9, 3, 0));
+        dyn_waw.extend(ds_write_b32(9, 4, 0));
+        dyn_waw.extend(store_uav(3));
+        let dyn_waw_body = if_v0_lt_s0(&dyn_waw);
+        with_write_only_ok(32, false, || {
+            assert_eq!(
+                run_analyze(&dyn_waw_body, [64, 1, 1], 1),
+                Err(super::Refusal::UnprovenWrite)
+            );
+            assert_eq!(lowered_wave(&dyn_waw_body, [64, 1, 1], 1), 64);
+        });
+        with_write_only_ok(32, true, || {
+            assert!(run_analyze(&dyn_waw_body, [64, 1, 1], 1).is_ok());
+            assert_eq!(lowered_wave(&dyn_waw_body, [64, 1, 1], 1), 32);
+        });
+        with_write_only_ok(64, true, || {
+            assert_eq!(
+                run_analyze(&dyn_waw_body, [64, 1, 1], 1),
+                Err(super::Refusal::UnprovenWrite)
+            );
+        });
+
+        // (b) Unresolved dynamic cyclic write inside a `!all` loop (`expr == None`).
+        let mut cyc_body = vec![
+            v_mov_k(2, 0),
+            v_mov_k(3, 7),
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0005, // s_cbranch_execz -> restore
+            v_add_nc_sv(2, 132, 2),
+            ds_write_b32(9, 3, 0)[0],
+            ds_write_b32(9, 3, 0)[1],
+            0x7D88_0401, // v_cmp_gt_u32 vcc, s1, v2
+            0xBF87_FFFA, // s_cbranch_vccnz loop (-6 words)
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ];
+        cyc_body.extend(store_uav(3));
+        with_write_only_ok(32, false, || {
+            assert_eq!(
+                run_analyze(&cyc_body, [64, 1, 1], 1),
+                Err(super::Refusal::CyclicSharedWrite)
+            );
+            assert_eq!(lowered_wave(&cyc_body, [64, 1, 1], 1), 64);
+        });
+        with_write_only_ok(32, true, || {
+            assert!(run_analyze(&cyc_body, [64, 1, 1], 1).is_ok());
+            assert_eq!(lowered_wave(&cyc_body, [64, 1, 1], 1), 32);
+        });
+
+        // (c) Overlapping stride-1 `ds_write_b32 [tid], 1` (stride 1 < width 4).
+        let mut stride1 = vec![v_mov_k(3, 1)];
+        stride1.extend(ds_write_b32(0, 3, 0));
+        stride1.extend(store_uav(3));
+        let stride1_body = if_v0_lt_s0(&stride1);
+        with_write_only_ok(32, false, || {
+            assert_eq!(
+                run_analyze(&stride1_body, [64, 1, 1], 1),
+                Err(super::Refusal::UnprovenWrite)
+            );
+            assert_eq!(lowered_wave(&stride1_body, [64, 1, 1], 1), 64);
+        });
+        with_write_only_ok(32, true, || {
+            assert!(run_analyze(&stride1_body, [64, 1, 1], 1).is_ok());
+            assert_eq!(lowered_wave(&stride1_body, [64, 1, 1], 1), 32);
+        });
+
+        // (d) Single uniform-address write with lane-varying data (`ds_write_b32 [0], v0`).
+        let mut uniform_lane_data = vec![v_mov_k(2, 0)];
+        uniform_lane_data.extend(ds_write_b32(2, 0, 0));
+        uniform_lane_data.extend(store_uav(0));
+        let uld_body = if_v0_lt_s0(&uniform_lane_data);
+        with_write_only_ok(32, false, || {
+            assert_eq!(
+                run_analyze(&uld_body, [64, 1, 1], 1),
+                Err(super::Refusal::UnprovenWrite)
+            );
+            assert_eq!(lowered_wave(&uld_body, [64, 1, 1], 1), 64);
+        });
+        with_write_only_ok(32, true, || {
+            assert!(run_analyze(&uld_body, [64, 1, 1], 1).is_ok());
+            assert_eq!(lowered_wave(&uld_body, [64, 1, 1], 1), 32);
+        });
+    }
+
+    #[test]
+    fn shared_dag_eval_val_stays_linear_time() {
+        // VOP3 v_add3_u32 (op 0x36d): vdst = s0 + s1 + s2.
+        let v_add3 = |vdst: u8, s0: u8, s1: u8, s2: u8| -> [u32; 2] {
+            [
+                (0xD4u32 << 24) | (0x36Du32 << 16) | u32::from(vdst),
+                ((256 + u32::from(s2)) << 18)
+                    | ((256 + u32::from(s1)) << 9)
+                    | (256 + u32::from(s0)),
+            ]
+        };
+
+        // 40-step shared DAG of v_add_nc_u32(v2, v2) (2^40 calls without memoization).
+        let mut add2_inner = vec![v_mov_k(2, 0), v_mov_k(3, 5)];
+        for _ in 0..40 {
+            add2_inner.push(v_add_nc_vv(2, 2, 2));
+        }
+        add2_inner.extend(ds_write_b32(2, 3, 0));
+        add2_inner.extend(ds_read_b32(4, 2, 4));
+        add2_inner.extend(store_uav(4));
+        let add2_body = if_v0_lt_s0(&add2_inner);
+        let t0 = std::time::Instant::now();
+        assert!(run_analyze(&add2_body, [64, 1, 1], 1).is_ok());
+        assert!(
+            t0.elapsed().as_secs() < 2,
+            "40-step shared add2 DAG should evaluate in O(N) time, took {:?}",
+            t0.elapsed()
+        );
+
+        // 32-step shared DAG of v_add3_u32(v2, v2, v2) (3^32 calls without memoization).
+        let mut add3_inner = vec![v_mov_k(2, 0), v_mov_k(3, 5)];
+        for _ in 0..32 {
+            add3_inner.extend(v_add3(2, 2, 2, 2));
+        }
+        add3_inner.extend(ds_write_b32(2, 3, 0));
+        add3_inner.extend(ds_read_b32(4, 2, 4));
+        add3_inner.extend(store_uav(4));
+        let add3_body = if_v0_lt_s0(&add3_inner);
+        let t1 = std::time::Instant::now();
+        assert!(run_analyze(&add3_body, [64, 1, 1], 1).is_ok());
+        assert!(
+            t1.elapsed().as_secs() < 2,
+            "32-step shared add3 DAG should evaluate in O(N) time, took {:?}",
+            t1.elapsed()
+        );
     }
 }

@@ -12,20 +12,6 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
-/// The bytes of payload every translated mesh shader declares and never
-/// reads: 4 with `VICTORY_MESH_LAUNCH=1`, none otherwise. With it the host
-/// puts an amplification shader of its own in front of the mesh shader
-/// (`victory-gpu`'s `launch`).
-pub fn mesh_payload_bytes() -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_LAUNCH").is_some_and(|v| v == "1")) {
-        4
-    } else {
-        0
-    }
-}
-/// The register space the host's amplification shader binds in (`b0`, `t0`, `u0`).
-pub const LAUNCH_SPACE: u32 = 9;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -38,51 +24,25 @@ pub const LAUNCH_SPACE: u32 = 9;
 /// root SRV also tells the host that the buffer views of the whole heap
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
-/// Root SRV `t<SLOT_TABLE_STRIDES>` in [`ROOT_CBV_SPACE`] for shaders that read
-/// [`SLOT_STRIDES`] metadata only for descriptor-table views. Kept distinct from
-/// [`SLOT_STRIDES`] so the host binds the table without running the full
-/// bindless heap buffer sweep.
+/// The same table of strides and format kinds as [`SLOT_STRIDES`], bound for
+/// shaders that only inspect views from descriptor tables (`RootType::Table`).
+/// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
+/// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// The program's constant table ([`super::HostShader::code_table`]): a raw
-/// root SRV the host fills once per shader. Kept in the shader as an
-/// internal constant array, the table becomes a per-thread array on the
-/// host (SPIR-V `Private`); read at a computed index, NVIDIA's driver puts
-/// it in scratch memory and reserves that scratch for every thread the card
-/// can hold (~125 MB per KB of table), inflating VRAM on hair-strand and
-/// raymarch programs. `VICTORY_CODE_TABLE_PRIVATE=1` keeps the old form.
-pub const SLOT_CODE_TABLE: u8 = 250;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride (max 2048).
-pub const VIEW_STRIDE_BITS: u32 = (1 << 24) - 1;
-/// Bit shift of the 4-bit raw-view start bias (0, 4, 8, or 12 bytes past the
-/// 16-byte floor of the host raw view) packed into a [`SLOT_STRIDES`] dword.
-pub const VIEW_BIAS_SHIFT: u32 = 24;
-/// Mask of the raw-view start bias in a [`SLOT_STRIDES`] dword.
-pub const VIEW_BIAS_MASK: u32 = 0xF << VIEW_BIAS_SHIFT;
+/// Root SRV of guest buffer addresses by resource-heap slot. The first
+/// 64-bit entry holds the title slot count, followed by one address per
+/// title slot and a zero address for an out-of-range index.
+pub const SLOT_VIEW_ADDRESSES: u8 = 250;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
+pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
-
-/// Whether translated shaders add the 0..15 byte raw-view start bias from
-/// [`SLOT_STRIDES`] / [`SLOT_TABLE_STRIDES`] bits `24..27` (`VICTORY_SLOT_BIAS=1`,
-/// off by default so existing shader caches stay valid until enabled).
-pub fn slot_bias_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_BIAS").is_some_and(|v| v == "1"))
-}
-/// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
-/// clamped to it.
+/// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
-/// Where the [`SLOT_STRIDES`] buffer's second table begins (bytes): two
-/// dwords per view heap slot, the title address of the buffer view (or
-/// ray-tracing structure) there, low 32 bits first; 0 for anything else.
-/// Read by a program that takes the address out of a descriptor it picks
-/// at a computed index and walks the memory behind it.
-pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
-/// Bytes of the whole [`SLOT_STRIDES`] buffer.
-pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -105,6 +65,38 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// With `VICTORY_SAMPLED_MARKS=1`: the root UAV `u<SLOT_SAMPLED>` in
+/// [`ROOT_CBV_SPACE`], one bit per view heap slot ([`SAMPLED_MARKS`]
+/// dwords), set by every texture read or sample through a slot picked from
+/// the heap. The host reads from it which of the textures shaders pick by
+/// index they use.
+pub const SLOT_SAMPLED: u8 = 251;
+/// Dwords of the [`SLOT_SAMPLED`] buffer: a bit for each of 2^22 slots
+/// (the largest host view heap, raw twins included).
+pub const SAMPLED_MARKS: u32 = 1 << 17;
+/// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
+/// meetings, wait iterations and wait atomics. Ours, not the title's.
+pub const SLOT_MEET: u8 = 252;
+
+/// The root UAV `u<SLOT_PAIR_MISSES>` in [`ROOT_CBV_SPACE`]: where the two
+/// host waves of a console wave note a meeting that ran out (one half waited
+/// its bound for the other, `lower/pair.rs`). [`PAIR_MISS_ENTRIES`] pairs of
+/// dwords: a program's key ([`program_key`] of its container) at entry
+/// `key % PAIR_MISS_ENTRIES`, then the number of waves that ran out. The host
+/// reads it back and names the programs in its frame log.
+pub const SLOT_PAIR_MISSES: u8 = 250;
+/// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
+pub const PAIR_MISS_ENTRIES: u32 = 256;
+
+/// The 32-bit key a translated program notes in [`SLOT_PAIR_MISSES`] by: the
+/// FNV-1a hash of its container's bytes, which the host computes the same way
+/// for the containers it translates.
+pub fn program_key(container: &[u8]) -> u32 {
+    container
+        .iter()
+        .fold(0x811C_9DC5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -143,14 +135,20 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host sets at a draw of a
+/// pixel program translated for the console's sample mask
+/// ([`super::with_pixel_mask`]): bit `i` set when pixel `i` of each 2x2 quad
+/// is drawn (`i` = x & 1 | (y & 1) << 1 in render-target pixels). The
+/// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
+/// one sample keeps a pixel when its sample 0 bit is set.
+pub const USER_PIXEL_MASK: u32 = 0x108;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
-    /// `[earlydepthstencil]`: depth and stencil are tested before the pixel
-    /// program runs (ShaderFlags bit 3, no SFI0 bit).
-    pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -240,8 +238,6 @@ pub fn set_raw_views(first: u32) {
 thread_local! {
     /// For a test's thread alone: [`constants_raw`].
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// For a test's thread alone: [`table_constants`].
-    pub(crate) static TABLE_CONSTANTS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
@@ -257,28 +253,6 @@ pub fn constants_raw() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
-}
-
-/// Table and heap constant buffers read as raw views directly in their main heap slot
-/// (`VICTORY_TABLE_CONSTANTS=1`; off by default). Unlike [`constants_raw`] on 4M heaps,
-/// this works on GPUs capped at 1M shader-visible views (`raw_views() == 0`), where
-/// raw twins do not exist: every constant buffer view in the heap is created as a raw SRV
-/// in its primary slot instead of a CBV, avoiding per-draw copies on 16-byte aligned data.
-/// Part of the translation: the shader cache keys on the switch when enabled.
-pub fn table_constants() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TABLE_CONSTANTS_HERE.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
-}
-
-/// Whether pixel shaders with `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` declare
-/// `[earlydepthstencil]` (`VICTORY_EARLY_DEPTH=0` disables it; on by default).
-pub fn early_depth_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
 }
 
 /// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
@@ -323,6 +297,8 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// Of those, the program's own (the first ones; ours follow).
+    pub title_lds_dwords: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -376,6 +352,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            title_lds_dwords: 0,
             lds: None,
             main,
             entry,
@@ -883,11 +860,16 @@ impl Shader {
             self.m.named_md("dx.viewIdState", vec![view_node]);
         }
 
+        // DXIL requires every signature element packed into the same row to
+        // share one interpolation mode. Integer / SV_IsFrontFace elements must
+        // stay constant (1); otherwise a read element's mode wins over unread
+        // siblings in the same row.
         if self.pixel {
-            container::same_mode_per_row(&mut self.inputs, true);
-        } else {
-            container::same_mode_per_row(&mut self.outputs, false);
+            reconcile_row_interp(&mut self.inputs);
+        } else if graphics {
+            reconcile_row_interp(&mut self.outputs);
         }
+
         let sigs = if graphics {
             let ins = self.signature_md(self.inputs.clone());
             let outs = self.signature_md(self.outputs.clone());
@@ -928,7 +910,7 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        mesh_payload_bytes(),
+                        0,
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];
@@ -975,6 +957,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1101,5 +1084,75 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+/// Ensures elements sharing a signature row declare one DXIL interpolation
+/// mode. Any integer or `SV_IsFrontFace` element forces the row to `constant`
+/// (`1`); otherwise, a used element's mode overrides unread siblings.
+fn reconcile_row_interp(elems: &mut [SigElement]) {
+    let mut row_mode: std::collections::HashMap<u32, (bool, Option<u8>)> =
+        std::collections::HashMap::new();
+    for e in elems.iter() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        let entry = row_mode.entry(row).or_insert((false, None));
+        if e.kind == 13 || e.comp != 9 {
+            entry.0 = true;
+        } else if e.usage != 0 && entry.1.is_none() {
+            entry.1 = Some(e.interp);
+        }
+    }
+    for e in elems.iter_mut() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        if let Some(&(force_const, used_mode)) = row_mode.get(&row) {
+            if force_const {
+                e.interp = 1;
+            } else if e.usage == 0
+                && let Some(m) = used_mode
+            {
+                e.interp = m;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn elem(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp,
+            interp,
+            row: Some(row),
+            col,
+            cols: 1,
+            usage,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn reconcile_row_interp_matches_constant_and_used_siblings() {
+        let mut elems = vec![
+            elem("TEXCOORD", 0, 9, 2, 7, 0, 0),
+            elem("SV_IsFrontFace", 13, 5, 1, 7, 1, 1),
+            elem("TEXCOORD", 0, 9, 2, 8, 0, 0),
+            elem("TEXCOORD", 0, 9, 3, 8, 1, 1),
+        ];
+        reconcile_row_interp(&mut elems);
+        assert_eq!(elems[0].interp, 1);
+        assert_eq!(elems[1].interp, 1);
+        assert_eq!(elems[2].interp, 3);
+        assert_eq!(elems[3].interp, 3);
     }
 }

@@ -19,7 +19,13 @@
 //! Where it runs: in the list's prelude (`HostList::prelude`), the list
 //! that runs just before the list at submission, so nothing the title's
 //! list has bound is disturbed. It reads the staging buffer as the card
-//! finds it when the prelude runs, which is what the PC wrote by then.
+//! finds it when the prelude runs, which is what the PC wrote by then:
+//! the same moment the copy of the CPU path read it.
+//!
+//! Exact: the shader moves the same bytes to the same places (a unit test
+//! compares it with the CPU detile byte for byte on the software adapter);
+//! levels on demand that are not the title's are zeros, by a mask the PC
+//! writes beside the bytes at each detiling.
 
 use std::sync::OnceLock;
 
@@ -228,8 +234,8 @@ pub(crate) struct Raw {
     pub(crate) bytes: u64,
 }
 
-pub(crate) fn raw_layout(read_bytes: u64, layout: &Layout) -> Raw {
-    let mask_at = read_bytes.next_multiple_of(16);
+pub(crate) fn raw_layout(layout: &Layout) -> Raw {
+    let mask_at = layout.size.next_multiple_of(16);
     let tables_at = mask_at + 16;
     let words: usize = layout.pattern_tables().iter().map(|t| t.len()).sum();
     Raw {
@@ -275,23 +281,22 @@ pub(crate) struct Job {
     pub(crate) groups: [u32; 3],
 }
 
-/// The dispatches that detile every subresource of `layout` from `first..mips`
-/// into a buffer laid out as `footprints` (and `rows`); `None` if one cannot
-/// be detiled this way (the texture is then detiled on the PC).
+/// The dispatches that detile every subresource of `layout` into a buffer
+/// laid out as `footprints` (and `rows`), subresource `i` being mip
+/// `i % mips` of slice `i / mips`; `None` if one cannot be detiled this
+/// way (the texture is then detiled on the PC).
 pub(crate) fn jobs(
     layout: &Layout,
     footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
     rows: &[u32],
-    first: u32,
     mips: u32,
     raw: &Raw,
 ) -> Option<Vec<Job>> {
-    let count = mips.checked_sub(first).filter(|&n| n > 0)?;
     let tables_at = u32::try_from(raw.tables_at).ok()?;
     let mask_at = u32::try_from(raw.mask_at).ok()?;
     let mut out = Vec::with_capacity(footprints.len());
     for (i, (footprint, &row_count)) in footprints.iter().zip(rows).enumerate() {
-        let (mip, slice) = (first + i as u32 % count, i as u32 / count);
+        let (mip, slice) = (i as u32 % mips, i as u32 / mips);
         let p = layout.detile_params(mip, slice)?;
         let f = footprint.Footprint;
         let bytes = u64::from(p.width) * u64::from(p.element_bytes);
@@ -338,31 +343,28 @@ pub(crate) fn jobs(
     Some(out)
 }
 
-/// Records the detiling of `raw_gpu_addr` (a staging slice on the card's way,
-/// in an upload heap) into `linear` (a buffer shaders may write, in the common
-/// state): `linear` goes to unordered access, the dispatches run, and it goes
-/// back to the common state, from which the copies into the texture take it.
-pub(crate) fn record(
-    list: &ID3D12GraphicsCommandList,
-    d: &Detiler,
-    raw_gpu_addr: u64,
-    linear: &ID3D12Resource,
-    jobs: &[Job],
-) {
+/// Records the detiling of `raw` (a staging buffer on the card's way, in
+/// an upload heap) into `linear` (a buffer shaders may write, in the
+/// common state): `linear` goes to unordered access, the dispatches run,
+/// and it goes back to the common state, from which the copies into the
+/// texture take it (a buffer is promoted to the copy source state by the
+/// copy itself). Leaves the list's compute root signature and pipeline
+/// set to the detiler's.
+pub(crate) fn record(list: &ID3D12GraphicsCommandList, d: &Detiler, raw: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job]) {
     use crate::host::transition;
     // SAFETY: an open list; live buffers the caller keeps until the list
     // has run; the detiler's own root signature.
     unsafe {
-        list.ResourceBarrier(&[transition(linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetComputeRootSignature(&d.root);
         list.SetPipelineState(&d.pso);
-        list.SetComputeRootShaderResourceView(1, raw_gpu_addr);
+        list.SetComputeRootShaderResourceView(1, raw.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(2, linear.GetGPUVirtualAddress());
         for job in jobs {
             list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
             list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
         }
-        list.ResourceBarrier(&[transition(linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+        crate::barstat::rb(list, &[transition(linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
     }
 }
 
@@ -467,6 +469,7 @@ mod tests {
         data.cast()
     }
 
+    /// A texture case: console description and the host's.
     struct Case {
         dimension: Dimension,
         width: u32,
@@ -477,6 +480,10 @@ mod tests {
         swizzle: Swizzle,
     }
 
+    /// The bytes the CPU detile and the card detile leave in a buffer laid
+    /// out as the host texture's subresources, for `case`, from the same
+    /// pseudo-random tiled bytes; `held` as the mask of held levels (the
+    /// CPU's zeros for the others, as `Staging::detile` writes them).
     fn both(rig: &mut Rig, d: &Detiler, case: &Case, held: u32) -> bool {
         let texture = Texture::new(&TextureDesc {
             dimension: case.dimension,
@@ -509,6 +516,7 @@ mod tests {
         unsafe {
             rig.device.GetCopyableFootprints(&host_desc, 0, count, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total));
         }
+        // The title's bytes.
         let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(case.width * 31 + case.height);
         let tiled: Vec<u8> = (0..layout.size)
             .map(|_| {
@@ -518,6 +526,8 @@ mod tests {
                 (seed >> 24) as u8
             })
             .collect();
+        // The CPU's way, as `Staging::detile`.
+        // (A last row's padding lies past `total`: room for the CPU's fills.)
         let mut cpu = vec![0xA5u8; total as usize + 4096];
         for (i, (footprint, &r)) in footprints.iter().zip(&rows).enumerate() {
             let (mip, slice) = (i as u32 % case.mips, i as u32 / case.mips);
@@ -531,8 +541,9 @@ mod tests {
             }
             layout.detile(&tiled, mip, slice, linear, pitch, pitch * r as usize).unwrap();
         }
-        let raw = raw_layout(layout.size, &layout);
-        let jobs = jobs(&layout, &footprints, &rows, 0, case.mips, &raw).expect("detilable on the card");
+        // The card's way.
+        let raw = raw_layout(&layout);
+        let jobs = jobs(&layout, &footprints, &rows, case.mips, &raw).expect("detilable on the card");
         let upload = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, raw.bytes);
         let data = map(&upload);
         // SAFETY: the mapping holds `raw.bytes`.
@@ -543,16 +554,17 @@ mod tests {
         }
         let linear = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, total);
         let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
-        // SAFETY: live upload buffer.
-        let raw_gpu = unsafe { upload.GetGPUVirtualAddress() };
         rig.run(|list| {
-            record(list, d, raw_gpu, &linear, &jobs);
-            // SAFETY: an open list; the buffers outlive the run.
+            record(list, d, &upload, &linear, &jobs);
+            // SAFETY: an open list; the buffers outlive the run. The linear
+            // buffer is promoted to the copy source state by the copy.
             unsafe { list.CopyBufferRegion(&back, 0, &linear, 0, total) };
         });
         let read = map(&back);
         // SAFETY: the read-back buffer holds `total` bytes the list wrote.
         let card = unsafe { std::slice::from_raw_parts(read.cast_const(), total as usize) };
+        // A row's own bytes must agree (the rest of a pitch is padding the
+        // copy into the texture never reads).
         let mut same = true;
         for (i, (footprint, &r)) in footprints.iter().zip(&rows).enumerate() {
             let mip = i as u32 % case.mips;
@@ -578,6 +590,10 @@ mod tests {
         same
     }
 
+    /// The card detiles every addressable mode as the CPU does, byte for
+    /// byte, on the software adapter: BC and plain formats of every element
+    /// size, mip tails, arrays, thick 3D, linear, and levels on demand that
+    /// are not the title's.
     #[test]
     fn the_card_detiles_as_the_cpu_does() {
         let Some(mut rig) = Rig::new() else {
@@ -609,8 +625,90 @@ mod tests {
         for case in &cases {
             all &= both(&mut rig, &d, case, u32::MAX);
         }
+        // Levels on demand: levels 0 and 1 not the title's (zeros), the rest held.
         all &= both(&mut rig, &d, &cases[0], !0b11);
         all &= both(&mut rig, &d, &cases[4], !0b1);
         assert!(all, "the card's detiling differs from the CPU's (see above)");
+    }
+
+    /// The costs this replaces, on this PC (run alone, in release:
+    /// `cargo test --release -p victory-gpu --lib gpudetile::tests::cpu_costs -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn cpu_costs() {
+        for (width, mips, format, swizzle) in [
+            (2048u32, 12u32, DXGI_FORMAT_BC7_UNORM, Swizzle::SW_64KB_S),
+            (2048, 12, DXGI_FORMAT_BC1_UNORM, Swizzle::SW_64KB_S),
+            (1024, 11, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_64KB_S),
+            (512, 10, DXGI_FORMAT_BC7_UNORM, Swizzle::SW_4KB_S),
+            (1024, 11, DXGI_FORMAT_R8G8B8A8_UNORM, Swizzle::SW_4KB_S),
+        ] {
+            let texture = Texture::new(&TextureDesc {
+                dimension: Dimension::Tex2d,
+                width,
+                height: width,
+                depth_or_array: 1,
+                mips,
+                format: format.0 as u32,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap();
+            let layout = &texture.planes[0].layout;
+            // Copies of the title's bytes past the CPU's caches (some 200
+            // MB), read in turn: cold, as title memory is.
+            let copies = ((200usize << 20) / layout.size as usize).clamp(2, 64);
+            let tiled: Vec<Vec<u8>> = (0..copies).map(|c| (0..layout.size).map(|i| (i * 7 + c as u64) as u8).collect()).collect();
+            // Linear rows of 256-byte aligned pitch, subresources 512 aligned.
+            let mut places = vec![];
+            let mut total = 0usize;
+            for m in &layout.mips {
+                let pitch = (m.width as usize * layout.desc.element_bytes as usize).next_multiple_of(256);
+                places.push((total, pitch, m.height as usize));
+                total = (total + pitch * m.height as usize).next_multiple_of(512);
+            }
+            // Destinations in write-combined memory, as an upload heap's
+            // mapping is on a card.
+            let wc = |bytes: usize| -> &'static mut [u8] {
+                use windows_sys::Win32::System::Memory::*;
+                // SAFETY: a fresh allocation of our own, never freed (a test).
+                unsafe {
+                    let at = VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_WRITECOMBINE);
+                    assert!(!at.is_null());
+                    std::slice::from_raw_parts_mut(at.cast::<u8>(), bytes)
+                }
+            };
+            let linear = wc(total + 4096);
+            let raw = wc(layout.size as usize);
+            let time = |f: &mut dyn FnMut(&[u8])| {
+                let started = std::time::Instant::now();
+                for t in &tiled {
+                    f(t);
+                }
+                started.elapsed().as_secs_f64() / copies as f64
+            };
+            let detile = time(&mut |t| {
+                for (mip, &(at, pitch, h)) in places.iter().enumerate() {
+                    layout.detile(t, mip as u32, 0, &mut linear[at..], pitch, pitch * h).unwrap();
+                }
+            });
+            let copy = time(&mut |t| {
+                raw.copy_from_slice(t);
+                std::hint::black_box(&raw);
+            });
+            let hash = time(&mut |t| {
+                std::hint::black_box(blake3::hash(t));
+            });
+            let mb = layout.size as f64 / 1e6;
+            eprintln!(
+                "{swizzle:?} {width}x{width} {format:?}: {mb:.1} MB, cold, into write-combined memory; detile {:.2} ms ({:.1} GB/s), plain copy {:.2} ms ({:.1} GB/s), blake3 {:.2} ms ({:.1} GB/s)",
+                detile * 1e3,
+                mb / detile / 1e3,
+                copy * 1e3,
+                mb / copy / 1e3,
+                hash * 1e3,
+                mb / hash / 1e3
+            );
+        }
     }
 }

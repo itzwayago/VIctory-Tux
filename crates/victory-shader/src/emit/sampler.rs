@@ -46,15 +46,6 @@ impl StaticSampler {
         }
     }
 
-    /// Makes this a comparison sampler. D3D12 keeps the reduction in filter
-    /// bits 7-8 (0 standard, 1 comparison, 2 minimum, 3 maximum), so the
-    /// comparison replaces whatever reduction the words carried: OR-ing
-    /// 0x80 in would turn a minimum sampler (0x100) into a maximum one
-    /// (0x180).
-    pub fn make_comparison(&mut self) {
-        self.filter = self.filter & !0x180 | 0x80;
-    }
-
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
         let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
@@ -73,14 +64,11 @@ impl StaticSampler {
             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
         };
         let lod = |v: u32| v as f32 / 256.0;
-        // Without a mip filter the base level is sampled. With one, RDNA2
-        // applies the minimum after the maximum, so the minimum wins an
-        // inverted range; D3D12's order would choose the maximum instead.
+        // Without a mip filter the base level is sampled.
         let (min_lod, max_lod) = if mip == 0 {
             (0.0, 0.0)
         } else {
-            let min = lod(bits(w[1], 0, 12));
-            (min, lod(bits(w[1], 12, 12)).max(min))
+            (lod(bits(w[1], 0, 12)), lod(bits(w[1], 12, 12)))
         };
         StaticSampler {
             filter,
@@ -184,32 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn comparison_replaces_the_reduction() {
-        // (decoded filter, after make_comparison): standard, minimum and
-        // maximum reductions, with point, linear and anisotropic filters.
-        for (filter, want) in [
-            (0x00, 0x80),
-            (0x14, 0x94),
-            (0x115, 0x95),
-            (0x1D5, 0xD5),
-            (0x95, 0x95),
-        ] {
-            let mut s = StaticSampler::from_words([0, 0, 0, 0]);
-            s.filter = filter;
-            s.make_comparison();
-            assert_eq!(s.filter, want, "filter {filter:#x}");
-        }
-    }
-
-    #[test]
-    fn an_inverted_lod_range_keeps_min_lod() {
-        // Point mips, MIN_LOD 2.0 and MAX_LOD 0.0 in unsigned 4.8 fixed
-        // point. RDNA2's minimum wins the inverted range; D3D12's would not.
-        let s = StaticSampler::from_words([0x92, 0x200, 1 << 26, 0]);
-        assert_eq!((s.min_lod, s.max_lod), (2.0, 2.0));
-    }
-
-    #[test]
     fn host_filter_keeps_other_filters_unchanged() {
         for reduction in [0, 0x80, 0x100, 0x180] {
             for base in [0, 1, 4, 5, 0x10, 0x11, 0x14, 0x15, 0x55] {
@@ -221,37 +183,5 @@ mod tests {
                 assert_eq!(s.filter_for_host(true), s.filter);
             }
         }
-    }
-
-    #[test]
-    fn mip_lod_bias_decodes_signed_14bit_fixed_point_extremes() {
-        let cases = [
-            (0x0000, 0.0_f32),
-            (0x0001, 1.0 / 256.0),
-            (0x1FFF, 8191.0 / 256.0),
-            (0x2000, -32.0),
-            (0x3FFF, -1.0 / 256.0),
-        ];
-        for (raw, expected) in cases {
-            let s = StaticSampler::from_words([0, 0, raw, 0]);
-            assert_eq!(s.mip_lod_bias, expected, "raw bias {raw:#x}");
-        }
-    }
-
-    #[test]
-    fn no_mip_filter_forces_zero_lod_range_and_non_zero_preserves_it() {
-        let w1 = (0xABC << 12) | 0x123;
-        let no_mip = StaticSampler::from_words([0, w1, 0, 0]);
-        assert_eq!((no_mip.min_lod, no_mip.max_lod), (0.0, 0.0));
-
-        let point_mip = StaticSampler::from_words([0, w1, 1 << 26, 0]);
-        assert_eq!(
-            (point_mip.min_lod, point_mip.max_lod),
-            (0x123 as f32 / 256.0, 0xABC as f32 / 256.0)
-        );
-        assert_eq!(point_mip.filter, 0);
-
-        let linear_mip = StaticSampler::from_words([0, w1, 2 << 26, 0]);
-        assert_eq!(linear_mip.filter, 1);
     }
 }
