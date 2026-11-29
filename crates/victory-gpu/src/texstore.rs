@@ -33,8 +33,8 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 pub(crate) const MIN_PREFIX: u64 = 32 << 10;
 /// Bytes of levels kept in memory at most (the rest is read from the folder
 /// when asked).
-const KEPT: u64 = 4 << 30;
-/// Cap on in-memory cached blobs when `VICTORY_RESIDENCY=1` reports a <= 32 GiB host.
+const KEPT: u64 = 1536 << 20;
+/// Cap on in-memory cached blobs when `VICTORY_RESIDENCY=1` reports a <= 24 GiB host.
 const KEPT_LIMITED: u64 = 512 << 20;
 
 fn kept_limit() -> u64 {

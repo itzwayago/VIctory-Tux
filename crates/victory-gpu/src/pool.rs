@@ -44,8 +44,11 @@ fn texture_block() -> u64 {
 }
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 1 GiB of them.
+/// The same while the card has room ([`room`]): 1 GiB of them at the default
+/// 64 MiB block size.
 const SPARE_KEPT: usize = 16;
+/// Byte cap for kept empty texture blocks so smaller blocks scale headroom evenly.
+const SPARE_KEPT_BYTES: u64 = (SPARE_KEPT as u64) * BLOCK;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
@@ -94,7 +97,8 @@ fn spares(memory: Option<[u64; 4]>, keep: bool, block_bytes: u64) -> usize {
     let ceiling = (u128::from(budget) * pct / 100) as u64;
     let headroom = ceiling.saturating_sub(used);
     let fit = (headroom / 2 / block_bytes) as usize;
-    fit.clamp(SPARE, SPARE_KEPT)
+    let cap = (SPARE_KEPT_BYTES / block_bytes).max(SPARE as u64) as usize;
+    fit.clamp(SPARE, cap)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -130,9 +134,11 @@ fn ahead() -> usize {
             return n;
         }
         // On <= 9 GiB VRAM budgets (8 GB GPUs), holding 12 empty 64 MiB blocks
-        // (768 MiB) starves the texture queue; keep 2 ripe blocks (128 MiB).
+        // (768 MiB) starves the texture queue; keep ~128 MiB of ripe blocks,
+        // scaling with smaller texture block sizes.
         let budget = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b);
-        if budget.is_some_and(|b| b <= (9u64 << 30)) { 2 } else { 12 }
+        let per_64 = if budget.is_some_and(|b| b <= (9u64 << 30)) { 2 } else { 12 };
+        per_64 * (BLOCK / texture_block()).max(1) as usize
     })
 }
 
@@ -420,14 +426,18 @@ pub(crate) fn texture_room() -> u64 {
     room_total.saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
-/// Whether a texture of `len` bytes (at 64 KiB) fits in a free range of an
-/// in-use texture block (not one of the empty blocks kept ahead).
+/// Whether a texture of `len` bytes (at 64 KiB) fits in a free range of a
+/// ripe, in-use texture block (not an unripe block or an empty one kept ahead).
 pub(crate) fn fits_free(len: u64) -> bool {
     const ALIGN: u64 = 64 << 10;
+    let ripe = Ripe::now();
     let mut pool = lock(&TEXTURES);
     pool.rested(now());
     let size = pool.size();
-    pool.blocks.iter().flatten().filter(|b| !b.free.whole(size)).any(|b| {
+    if len > size {
+        return false;
+    }
+    pool.blocks.iter().flatten().filter(|b| ripe.is(b) && !b.free.whole(size)).any(|b| {
         b.free.0.iter().any(|(&start, &free_len)| start.next_multiple_of(ALIGN) + len <= start + free_len)
     })
 }
@@ -875,7 +885,7 @@ mod tests {
         assert_eq!(spares(Some([15_300 << 20, 12 * GIB, 0, 0]), true, BLOCK), 5);
         assert_eq!(spares(Some([15_667 << 20, 12 * GIB, 0, 0]), true, BLOCK), 8);
         assert_eq!(spares(Some([7424 << 20, 5632 << 20, 0, 0]), true, BLOCK), 5);
-        assert_eq!(spares(Some([7424 << 20, 5632 << 20, 0, 0]), true, 16 << 20), SPARE_KEPT);
+        assert_eq!(spares(Some([7424 << 20, 5632 << 20, 0, 0]), true, 16 << 20), 21);
         assert_eq!(spares(Some([24 * GIB, 20 * GIB, 0, 0]), true, BLOCK), 3);
         assert_eq!(spares(Some([100 * GIB, 85 * GIB, 0, 0]), true, BLOCK), SPARE);
         assert_eq!(spares(Some([100 * GIB, 95 * GIB, 0, 0]), true, BLOCK), SPARE);

@@ -2156,12 +2156,15 @@ impl State {
                     }
                     if srv && slot == victory_shader::emit::SLOT_CODE_TABLE {
                         // Ours: the program's constant table, kept for the process.
-                        // SAFETY: an open list; the table buffer is never freed.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootShaderResourceView(param, stage.code_table);
-                            } else {
-                                l.SetGraphicsRootShaderResourceView(param, stage.code_table);
+                        // Skip binding if the shader stage has no table (`code_table == 0`).
+                        if stage.code_table != 0 {
+                            // SAFETY: an open list; the table buffer is never freed.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, stage.code_table);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, stage.code_table);
+                                }
                             }
                         }
                         continue;

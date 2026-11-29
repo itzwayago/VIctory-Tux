@@ -6,7 +6,7 @@
 //! of commit (out again above 5 / 6) texture prefetch is limited to 64 MiB a
 //! frame and idle scratch and staging blocks are let go; below 1.5 GiB of
 //! commit to 16 MiB; the texture pass stops below 512 MiB of commit, new
-//! staging blocks for textures picked by index below 1 GiB. With 32 GiB of RAM
+//! staging blocks for textures picked by index below 1 GiB. With 24 GiB of RAM
 //! or less (or `VICTORY_RESIDENCY_LIMITED=1`) the budgets of a smaller PC.
 //! Off, nothing here changes anything, except that for 500 ms after the card
 //! refused memory (E_OUTOFMEMORY) the texture pass stops ([`upload_refused`]).
@@ -117,7 +117,7 @@ pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
     *LIMITED.get_or_init(|| {
         on() && (std::env::var_os("VICTORY_RESIDENCY_LIMITED").is_some_and(|v| v == "1")
-            || memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+            || memory_status().is_some_and(|s| s.ullTotalPhys <= 24 * GIB))
     })
 }
 

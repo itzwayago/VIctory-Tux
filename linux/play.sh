@@ -38,7 +38,7 @@
 #   --gamemode              Wrap launch inside gamemoderun after gamescope -- (default: on)
 #   --no-gamemode           Disable gamemoderun
 #   --mangohud              Enable MangoHud overlay (--mangoapp with gamescope)
-#   --lit / --no-lit        Enable/disable ambient fill (default: on, VICTORY_AMBIENT=0.85)
+#   --lit / --no-lit        Enable/disable ambient fill (default: on, VICTORY_AMBIENT=0.72)
 #   --rt                    Enable title ray tracing (sets VICTORY_RT_MISS=0, VICTORY_SKIP_RT=0; experimental on NVIDIA)
 #   --fps60                 Raise frame interval cap to 60 FPS (VICTORY_FRAME_INTERVAL_MS=16.667)
 #   --dry-run               Print resolved paths and environment without launching
@@ -330,13 +330,71 @@ export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3d11,d3d10core,d3dcompiler_47=n"
 export PROTON_USE_NTSYNC="${PROTON_USE_NTSYNC:-1}"
 export WINEFSYNC="${WINEFSYNC:-1}"
 
+wpath() {
+  local p="$1"
+  printf 'Z:%s\n' "${p//\//\\}"
+}
+
+find_upscaler_dir() {
+  local dll="$1"
+  shift
+  for cand in "$@"; do
+    if [ -n "$cand" ] && [ -f "$cand/$dll" ]; then
+      readlink -f "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+FFX_DIR="$(find_upscaler_dir amd_fidelityfx_upscaler_dx12.dll \
+  "$RT/bin/ffx" "$RT/bin" "$BASE/ffx" "$WORKSPACE_ROOT/mutant-runtime/bin/ffx" || true)"
+DLSS_DIR="$(find_upscaler_dir nvngx_dlss.dll \
+  "$RT/bin/dlss" "$RT/bin" "$BASE/dlss" "$WORKSPACE_ROOT/mutant-runtime/bin/dlss" || true)"
+STREAMLINE_DIR="$(find_upscaler_dir sl.interposer.dll \
+  "${DLSS_DIR:-}" "$RT/bin/dlss" "$RT/bin" "$BASE/dlss" "$WORKSPACE_ROOT/mutant-runtime/bin/dlss" || true)"
+
+# Native PC temporal upscaler paths (--fsr / --dlss / --native)
+if [ -n "$FFX_DIR" ] && [ -z "${VICTORY_FIDELITYFX_DIR+x}" ]; then
+  export VICTORY_FIDELITYFX_DIR="$(wpath "$FFX_DIR")"
+fi
+if [ -n "$DLSS_DIR" ] && [ -z "${VICTORY_DLSS_DIR+x}" ]; then
+  export VICTORY_DLSS_DIR="$(wpath "$DLSS_DIR")"
+fi
+if [ -n "$STREAMLINE_DIR" ] && [ -z "${VICTORY_STREAMLINE_DIR+x}" ]; then
+  export VICTORY_STREAMLINE_DIR="$(wpath "$STREAMLINE_DIR")"
+fi
+
+# Auto-enable NVIDIA DLSS (Streamline) on NVIDIA GPUs when DLLs are present, or FSR fallback
+if [ -z "$UPSCALER_MODE" ] && [ "$PRESET" != "safe" ] && [ -z "${VICTORY_UPSCALER+x}" ]; then
+  if [[ "$GPU_PROFILE" == nvidia-* ]] && { [ -n "${VICTORY_DLSS_DIR:-}" ] || [ -n "${VICTORY_STREAMLINE_DIR:-}" ]; }; then
+    case "$PRESET" in
+      balanced|perf936)
+        UPSCALER_MODE="dlss"
+        UPSCALER_PRESET="balanced"
+        ;;
+      perf720|fast|sharp|1080p|1440p-fsr)
+        UPSCALER_MODE="dlss"
+        UPSCALER_PRESET="quality"
+        ;;
+    esac
+  elif [ -n "${VICTORY_FIDELITYFX_DIR:-}" ]; then
+    case "$PRESET" in
+      balanced|sharp|1080p|1440p-fsr)
+        UPSCALER_MODE="fsr"
+        UPSCALER_PRESET="quality"
+        ;;
+    esac
+  fi
+fi
+
 # GPU driver / vkd3d-proton environment
 case "$GPU_PROFILE" in
   nvidia-*)
     export DXVK_CONFIG="${DXVK_CONFIG:-dxgi.hideNvidiaGpu = False}"
     export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains,VK_EXT_descriptor_heap}"
     if [ "$PRESET" != "safe" ]; then
-      NV_VKD3D_BASE="no_staggered_submit,force_static_cbv,memory_allocator_skip_clear"
+      NV_VKD3D_BASE="no_staggered_submit,force_static_cbv,memory_allocator_skip_clear,no_descriptor_heap"
       if [ "${DETECTED_BAR1_MB:-0}" -gt 512 ]; then
         NV_VKD3D_BASE="$NV_VKD3D_BASE,no_upload_hvv"
       fi
@@ -362,30 +420,6 @@ case "$GPU_PROFILE" in
     fi
     ;;
 esac
-
-wpath() {
-  local p="$1"
-  printf 'Z:%s\n' "${p//\//\\}"
-}
-
-find_upscaler_dir() {
-  local dll="$1"
-  shift
-  for cand in "$@"; do
-    if [ -n "$cand" ] && [ -f "$cand/$dll" ]; then
-      readlink -f "$cand"
-      return 0
-    fi
-  done
-  return 1
-}
-
-FFX_DIR="$(find_upscaler_dir amd_fidelityfx_upscaler_dx12.dll \
-  "$RT/bin/ffx" "$RT/bin" "$BASE/ffx" "$WORKSPACE_ROOT/mutant-runtime/bin/ffx" || true)"
-DLSS_DIR="$(find_upscaler_dir nvngx_dlss.dll \
-  "$RT/bin/dlss" "$RT/bin" "$BASE/dlss" "$WORKSPACE_ROOT/mutant-runtime/bin/dlss" || true)"
-STREAMLINE_DIR="$(find_upscaler_dir sl.interposer.dll \
-  "${DLSS_DIR:-}" "$RT/bin/dlss" "$RT/bin" "$BASE/dlss" "$WORKSPACE_ROOT/mutant-runtime/bin/dlss" || true)"
 
 if [ "$DRY_RUN" = 0 ]; then
   if [ -n "$PATCHED_WS" ] && [ -x "$PATCHED_WS" ]; then
@@ -449,15 +483,15 @@ d VICTORY_SHOW_AFTER 1
 d VICTORY_PIPELINE_BOOK 1
 d VICTORY_AMBIENT_SETTLE 250,3
 d VICTORY_AMBIENT_SPECULAR 1
-d VICTORY_AMBIENT_FLOOR 0.22
-d VICTORY_AMBIENT_AIR 1.5
+d VICTORY_AMBIENT_FLOOR 0.10
+d VICTORY_AMBIENT_AIR 1.0
 d VICTORY_AMBIENT_MOST 2.0
 d VICTORY_TEARING 1
 d VICTORY_XMA_REFILL 1
 d VICTORY_WAIT_RESIDENT 0
 d VICTORY_TEXBACK_ASYNC 1
 d VICTORY_NO_WATCHDOG 1
-d VICTORY_FILL_FREE_PIECES 1
+d VICTORY_FILL_FREE_PIECES 0
 d VICTORY_RESIDENCY 1
 d VICTORY_DSP_CONVOLVE 1
 d VICTORY_LEAVE_OUT 02384a60fda6f2d0,731a39171b568298
@@ -471,10 +505,11 @@ else
     d VICTORY_SKIP_RT 0
   else
     d VICTORY_SKIP_RT 1
+    d VICTORY_ACTIVATE_RAYS 0
   fi
 fi
 
-# Per-GPU memory and dynamic heap defaults (no destructive mip drops)
+# Per-GPU memory and dynamic heap defaults
 case "$GPU_PROFILE" in
   nvidia-8gb)
     if [ "$PRESET" = "safe" ]; then
@@ -483,12 +518,13 @@ case "$GPU_PROFILE" in
       [ -z "${VICTORY_CARD_BUFFERS_MIN_MB+x}" ] && d VICTORY_CARD_BUFFERS_MIN_KB 256
     fi
     d VICTORY_CARD_BUFFERS_MB 1024
-    d VICTORY_CARD_ROOM_FOR_TARGETS_MB 768
+    d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1024
     d VICTORY_MEMORY_CARD_MB 1024
-    d VICTORY_TEXTURE_BLOCK_MB 16
+    d VICTORY_TEXTURE_BLOCK_MB 64
     d VICTORY_TEXTURE_ROOM_PERCENT 92
-    d VICTORY_TEXTURE_STAGE_MB 192
-    d VICTORY_TEXTURE_MIP_DROP 0
+    d VICTORY_TEXTURE_STAGE_MB 256
+    d VICTORY_TEXTURE_MIP_DROP 1
+    d VICTORY_TEXTURE_MIP_DROP_MIN_SIZE 2048
     d VICTORY_LEVELS_ON_DEMAND 0
     d VICTORY_DYNAMIC_SLOTS 393216
     d VICTORY_MAX_PRELUDES 32
@@ -545,7 +581,7 @@ esac
 
 # Texture streaming & queue drainage
 d VICTORY_TEXTURE_STORE "$(wpath "$RT/cache/texstore")"
-d VICTORY_EARLY_TEXTURES_MS 20
+d VICTORY_EARLY_TEXTURES_MS 30
 d VICTORY_BAKE_TEXTURES_MS 1500
 d VICTORY_TEXTURE_STAGE_MS 350
 d VICTORY_TEXTURE_LOOK_MS 500
@@ -594,27 +630,7 @@ case "$PRESET" in
     ;;
 esac
 
-# Native PC temporal upscaler wiring (--fsr / --dlss / --native)
-if [ -n "$FFX_DIR" ] && [ -z "${VICTORY_FIDELITYFX_DIR+x}" ]; then
-  export VICTORY_FIDELITYFX_DIR="$(wpath "$FFX_DIR")"
-fi
-if [ -n "$DLSS_DIR" ] && [ -z "${VICTORY_DLSS_DIR+x}" ]; then
-  export VICTORY_DLSS_DIR="$(wpath "$DLSS_DIR")"
-fi
-if [ -n "$STREAMLINE_DIR" ] && [ -z "${VICTORY_STREAMLINE_DIR+x}" ]; then
-  export VICTORY_STREAMLINE_DIR="$(wpath "$STREAMLINE_DIR")"
-fi
-
-# Auto-enable PC FSR 3.1.6 (quality) on balanced/sharp/1080p when DLL is present and user did not pin VICTORY_UPSCALER
-if [ -z "$UPSCALER_MODE" ] && [ "$PRESET" != "safe" ] && [ -n "${VICTORY_FIDELITYFX_DIR:-}" ] && [ -z "${VICTORY_UPSCALER+x}" ]; then
-  case "$PRESET" in
-    balanced|sharp|1080p|1440p-fsr)
-      UPSCALER_MODE="fsr"
-      UPSCALER_PRESET="quality"
-      ;;
-  esac
-fi
-
+# Native PC temporal upscaler flags (--fsr / --dlss / --native)
 case "$UPSCALER_MODE" in
   fsr)
     [ -n "${VICTORY_FIDELITYFX_DIR:-}" ] || {
@@ -689,11 +705,12 @@ else
   d VICTORY_PORT_CONSTANTS 0
   d VICTORY_PORT_CONSTANTS_ORDER 1
   d VICTORY_PORT_CBV 1
-  d VICTORY_PORT_DESCRIPTORS 0
+  d VICTORY_PORT_DESCRIPTORS 1
   d VICTORY_TABLE_CONSTANTS 0
-  d VICTORY_TABLE_NAMED_ONLY 0
+  d VICTORY_TABLE_NAMED_ONLY 1
   d VICTORY_SLOT_BIAS 0
-  d VICTORY_WC_NO_BACK 0
+  d VICTORY_WC_NO_BACK 1
+  d VICTORY_WC_NO_BACK_MIN_KB 1024
   d VICTORY_COPIES_IN_PLACE 1
   d VICTORY_INPLACE 1
   d VICTORY_ASYNC_SUBMIT 1
@@ -702,7 +719,7 @@ else
   d VICTORY_MESH_DYN_COUNTS 1
   d VICTORY_SHADER_OPT 63
   d VICTORY_PIPELINE_WAIT_MS 0
-  d VICTORY_MAX_ANISO 16
+  d VICTORY_MAX_ANISO 8
   d VICTORY_MIP_BIAS 0
 fi
 
@@ -728,7 +745,7 @@ else
   fi
 fi
 
-[ "$LIT" = 1 ] && export VICTORY_AMBIENT="${VICTORY_AMBIENT:-0.85}"
+[ "$LIT" = 1 ] && export VICTORY_AMBIENT="${VICTORY_AMBIENT:-0.72}"
 [ "$FPS60" = 1 ] && export VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}"
 
 # Auto-detect display resolution & refresh rate if gamescope output is "auto"
@@ -837,8 +854,8 @@ if [ "$DRY_RUN" = 1 ]; then
   if [ "$USE_GAMESCOPE" = 1 ]; then
     echo "Gamescope:         ${GS_OUT_EFF} -> ${GS_OUT}@${GS_RATE}Hz | backend=${RESOLVED_GS_BACKEND} (ask=${GS_BACKEND}) | filter=${GS_FILTER} sharpness=${GS_SHARPNESS}"
   fi
-  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TARGETS_ROOM=${VICTORY_CARD_ROOM_FOR_TARGETS_MB:-unset}MB | MEM_CARD=${VICTORY_MEMORY_CARD_MB:-unset}MB | TEX_BLOCK=${VICTORY_TEXTURE_BLOCK_MB:-64}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}% | MIP_DROP=${VICTORY_TEXTURE_MIP_DROP:-0} | LEVELS_ON_DEMAND=${VICTORY_LEVELS_ON_DEMAND:-0} | DYN_SLOTS=${VICTORY_DYNAMIC_SLOTS:-unset} | RESIDENCY=${VICTORY_RESIDENCY:-0}"
-  echo "Renderer / Opts:   RELAY=$VICTORY_RELAY | CARD_STEPS=$VICTORY_CARD_STEPS (LEARN=${VICTORY_CARD_STEPS_LEARN:-0}) | GPU_DETILE=${VICTORY_GPU_DETILE:-0} | GUARD=$VICTORY_PORT_GUARD | JOURNAL=$VICTORY_PORT_JOURNAL | CONST=$VICTORY_PORT_CONSTANTS (ORDER=${VICTORY_PORT_CONSTANTS_ORDER:-1}) | DESC=${VICTORY_PORT_DESCRIPTORS:-0} | SLOT_BIAS=${VICTORY_SLOT_BIAS:-0} | TABLE_NAMED=${VICTORY_TABLE_NAMED_ONLY:-0} | WC_NO_BACK=${VICTORY_WC_NO_BACK:-0} | COPIES_IN_PLACE=${VICTORY_COPIES_IN_PLACE:-1} | SKIP_RT=${VICTORY_SKIP_RT:-0} | FETCH_CHECK=${VICTORY_FETCH_CHECK:-1} | INPLACE=${VICTORY_INPLACE:-0} | SHADER_OPT=${VICTORY_SHADER_OPT:-63} | SPLIT_LDS=${VICTORY_SPLIT_LDS_OPT:-0} | FREE_PIECES=${VICTORY_FILL_FREE_PIECES:-1} | WATCHDOG_OFF=${VICTORY_NO_WATCHDOG:-0} | DSP=${VICTORY_DSP_CONVOLVE:-1}"
+  echo "VRAM / Buffers:    MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MIN_MB=${VICTORY_CARD_BUFFERS_MIN_MB:-unset} | MAX=${VICTORY_CARD_BUFFERS_MB}MB | TARGETS_ROOM=${VICTORY_CARD_ROOM_FOR_TARGETS_MB:-unset}MB | MEM_CARD=${VICTORY_MEMORY_CARD_MB:-unset}MB | TEX_BLOCK=${VICTORY_TEXTURE_BLOCK_MB:-64}MB | TEX_ROOM=${VICTORY_TEXTURE_ROOM_PERCENT}% | MIP_DROP=${VICTORY_TEXTURE_MIP_DROP:-0} (MIN=${VICTORY_TEXTURE_MIP_DROP_MIN_SIZE:-unset}) | LEVELS_ON_DEMAND=${VICTORY_LEVELS_ON_DEMAND:-0} | DYN_SLOTS=${VICTORY_DYNAMIC_SLOTS:-unset} | RESIDENCY=${VICTORY_RESIDENCY:-0}"
+  echo "Renderer / Opts:   RELAY=$VICTORY_RELAY | CARD_STEPS=$VICTORY_CARD_STEPS (LEARN=${VICTORY_CARD_STEPS_LEARN:-0}) | GPU_DETILE=${VICTORY_GPU_DETILE:-0} | GUARD=$VICTORY_PORT_GUARD | JOURNAL=$VICTORY_PORT_JOURNAL | CONST=$VICTORY_PORT_CONSTANTS (ORDER=${VICTORY_PORT_CONSTANTS_ORDER:-1}) | DESC=${VICTORY_PORT_DESCRIPTORS:-0} | SLOT_BIAS=${VICTORY_SLOT_BIAS:-0} | TABLE_NAMED=${VICTORY_TABLE_NAMED_ONLY:-0} | WC_NO_BACK=${VICTORY_WC_NO_BACK:-0} (MIN_KB=${VICTORY_WC_NO_BACK_MIN_KB:-unset}) | COPIES_IN_PLACE=${VICTORY_COPIES_IN_PLACE:-1} | SKIP_RT=${VICTORY_SKIP_RT:-0} | ACTIVATE_RAYS=${VICTORY_ACTIVATE_RAYS:-1} | FETCH_CHECK=${VICTORY_FETCH_CHECK:-1} | INPLACE=${VICTORY_INPLACE:-0} | SHADER_OPT=${VICTORY_SHADER_OPT:-63} | SPLIT_LDS=${VICTORY_SPLIT_LDS_OPT:-0} | FREE_PIECES=${VICTORY_FILL_FREE_PIECES:-1} | WATCHDOG_OFF=${VICTORY_NO_WATCHDOG:-0} | DSP=${VICTORY_DSP_CONVOLVE:-1}"
   echo "Visual / Filter:   AMBIENT=${VICTORY_AMBIENT:-off} (SPEC=${VICTORY_AMBIENT_SPECULAR:-1}, FLOOR=${VICTORY_AMBIENT_FLOOR:-0}, AIR=${VICTORY_AMBIENT_AIR:-0}, MOST=${VICTORY_AMBIENT_MOST:-4.0}) | ANISO=${VICTORY_MAX_ANISO:-16} | MIP_BIAS=${VICTORY_MIP_BIAS:-0} | TEARING=${VICTORY_TEARING:-0} | LEAVE_OUT=${VICTORY_LEAVE_OUT:-none}"
   echo "Caches / Data:     $RT/cache (texstore=$VICTORY_TEXTURE_STORE) | data=$RT/data"
   echo "Command:           ${FINAL_CMD[*]}"
