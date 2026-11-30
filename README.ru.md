@@ -1,36 +1,74 @@
 # VIctory-Tux (Русская версия)
 
-**Linux-редакция [VIctory](https://github.com/trustno1-coder/VIctory-NVIDIA) для Wine / Proton + `vkd3d-proton`, синхронизированная с `VIctory-NVIDIA v2026.11.29.05` и оптимизированная под видеокарты NVIDIA 8+ ГБ и AMD RADV.**
+**Linux-редакция [VIctory](https://github.com/trustno1-coder/VIctory-NVIDIA) для Wine / Proton + `vkd3d-proton` — установка одной командой, графический лаунчер на Linux, обход холостых RT-проходов GPU, `pool::fits_free()`, FSR 3.1 Frame Gen и DLSS.**
 
-> [English README](README.md) · [Руководство по Linux](docs/LINUX_GUIDE.md) · [История изменений](CHANGELOG.md) · [Отброшенные флаги](docs/REJECTED.md) · [Благодарности](CREDITS.md)
+> [English README](README.md) · [Обсуждения (Discussions)](https://github.com/itzwayago/VIctory-Tux/discussions) · [Руководство по Linux](docs/LINUX_GUIDE.md) · [История изменений](CHANGELOG.md) · [Отброшенные флаги](docs/REJECTED.md) · [Благодарности](CREDITS.md)
 
 > **Важно:** в репозитории нет игровых файлов, ассетов, ключей дешифрования и проприетарных DLL. Используйте только собственный легально полученный образ.
 
 ---
 
-## Что нового в `v0.7.0`
+## Установка одной командой (без компиляции Rust)
 
-Релиз `v0.7.0` переведён на **`VIctory-NVIDIA v2026.11.29.05`** (без изменений в `victory-shader`, поэтому существующий кэш шейдеров от `v0.6.0` подхватывается сразу без повторной компиляции) и точечно решает две главные проблемы по телеметрии 8 ГБ NVIDIA:
+```bash
+curl -fsSL https://raw.githubusercontent.com/itzwayago/VIctory-Tux/main/linux/install.sh | bash
+```
 
-1. **Прирост FPS и разгрузка GPU/CPU (`v2026.11.29.05` + отключение холостых RT-проходов):**
-   - По умолчанию включены `VICTORY_RT_SKIP_DEAD=1` и `VICTORY_RT_SKIP_GATHER_COPY=1` (при выключенном `--rt`), убирающие холостой скиннинг BVH, генерацию геометрии волос под BVH, трассировку лучей и `CS_Primary_GatherCopy`. Опция `--skip-probes` дополнительно пропускает 3 вычислительных прохода зондов освещения.
-   - Интегрированы 10 апстримных ускорений CPU/write-watch/copy + `VICTORY_DUE_INDEX=1` (быстрая индексация очереди текстур) и `VICTORY_FILL_TITLE=1`.
-2. **Борьба с мылом на 8 ГБ (`pool::fits_free()` и настройка лимитов VRAM):**
-   - Добавлен `VICTORY_FILL_FREE_PIECES=1`: текстуры допускаются в уже выделенные свободные промежутки занятых блоков памяти без дополнительного расхода VRAM.
-   - Сбалансированы пороги для 8 ГБ: `VICTORY_CARD_BUFFERS_MB=800`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768`, `VICTORY_TEXTURE_ROOM_PERCENT=93` (при FG остаётся `80`), что убирает ложные блокировки `no room`.
-   - Опция `--sharp-1440p` включает чёткое масштабирование `gamescope -F fsr --sharpness 3` для мониторов `1440p`.
-3. **Меню настроек `F1` и панель телеметрии `F3` прямо в игре:** настройки сохраняются в `<runtime>/victory-settings.txt` и применяются при каждом запуске через `linux/play.sh`.
-4. **Мышь и клавиатура (`--mnk`):** полноценное управление через `bindings.ini` (редактируется прямо из меню `F1`).
-5. **AMD FSR 3 Frame Generation 2× (`framegen` / `--fg`) и NVIDIA DLSS:** на **RTX 20 / 30 и AMD** автоматически подключается связка **NVIDIA DLSS Super Resolution** (`quality` `720p -> 1080p`) + **AMD FSR 3.1.6 Frame Generation 2×**, на **RTX 40 / 50** — **DLSS Frame Generation**.
-6. **Защита от OOM на Linux (8 ГБ NVIDIA и малый BAR1 256 МиБ):** отключены проблемные на `620.x` расширения Vulkan (`VK_NV_raw_access_chains`, `VK_EXT_descriptor_heap`) + `no_descriptor_heap`, `no_upload_hvv` включается только при `BAR1 > 512 МиБ`, настроены окна буферов (`MIN_KB=256`, `WINDOW_KB=1024`, `DYNAMIC_SLOTS=393216`).
+Или из локальной копии репозитория:
+
+```bash
+git clone https://github.com/itzwayago/VIctory-Tux.git
+cd VIctory-Tux
+./linux/install.sh
+```
+
+Скрипт [`linux/install.sh`](linux/install.sh) автоматически:
+1. Скачает свежий релизный `victory.exe` с [GitHub Releases](https://github.com/itzwayago/VIctory-Tux/releases) в `<runtime>/bin/victory.exe`.
+2. Загрузит и проверит по SHA-256 официальные DLL **AMD FidelityFX SDK v2.4.0** (FSR 3.1.6 FG / Upscaler) и **NVIDIA Streamline v2.14.16** (DLSS) через [`linux/fetch-upscalers.sh`](linux/fetch-upscalers.sh).
+3. Найдёт установленный Proton (`Proton-CachyOS`, `GE-Proton` или Steam `Proton - Experimental`) и проверит/поставит `d3dcompiler_47.dll`.
+4. Создаст ярлык **`VIctory-Tux Launcher`** в меню приложений (`~/.local/share/applications/victory-tux.desktop`).
 
 ---
 
-## Быстрый старт (Linux)
+## Графический лаунчер для Linux
 
-### 1. Сборка `victory.exe`
+Запускайте **`VIctory-Tux Launcher`** из меню приложений или из терминала:
 
-Требуются `rustup` (`1.98.1` из `rust-toolchain.toml`), `cargo-xwin`, `curl`, `python3` и **Proton-CachyOS (`x86_64_v3`)**.
+```bash
+./linux/launcher.sh
+```
+
+Интерфейс на PySide6 (с резервным вариантом на PyQt6 / tkinter):
+- **Автоопределение железа:** показывает GPU, объём VRAM, размер PCIe `BAR1`, число потоков CPU, RAM и активный Proton.
+- **5 карточек профилей:** `framegen` (рекомендуется для 8 ГБ), `perf`, `balanced`, `1440p` и `safe`.
+- **Удобная настройка флагов:** выбор апскейлера (`DLSS` / `FSR 2` / `FSR 3` / `Native`), генератора кадров (`auto` / `fsr` / `dlss`), `--skip-probes`, `--sharp-1440p`, `--mnk`, `--rt`, MangoHud, Gamescope и пользовательских аргументов.
+- **Проверка готовности и обслуживание:** индикаторы для `victory.exe`, `Game EXE`, `FSR 3.1 FG`, `DLSS DLLs`, `d3dcompiler_47` и `Proton`, кнопки обновления `victory.exe`, загрузки SDK, прогрева шейдеров (`--preload`), встроенного редактора `bindings.ini`, открытия логов, `--dry-run`, остановки процесса и живой консоли лога.
+
+---
+
+## Подтверждённые замеры (RTX 2060 SUPER 8 ГБ, Linux)
+
+Снято вживую на Linux (драйвер NVIDIA `620.70.06`, `BAR1 = 256 МиБ`, вывод `1920x1080`, кодовая база синхронизирована с `VIctory-NVIDIA v2026.11.29.05`, без сброса кэша шейдеров с `v0.6.0`):
+
+| Версия и профиль | Апскейлинг и Frame Gen | Базовый FPS (мед / макс) | Итоговый FPS (с FG) | Время GPU | Паузы `WAIT_RESIDENT` | Допуск в `fits_free` | События `no_room` | Вылеты / Xid |
+|---|---|---|---|---|---|---|---|---|
+| **`v0.6.0` `balanced`** | DLSS Quality `720p -> 1080p`, без FG | `10.9` мед. | — | `~72–85 мс` | `22.1 с` (`28,800x`) | `0` | `293,500` | `0 / 0` |
+| **`v0.8.0` `balanced`** | DLSS Quality `720p -> 1080p`, без FG | **`9.56`** / `14.14` | — | `80.5 мс` | **`1.5 с`** (`5,600x`) | **`36,000`** | **`11,000`** | `0 / 0` |
+| **`v0.8.0` `framegen`** | DLSS Quality `720p -> 1080p` + FSR 3.1 FG 2x | **`9.58`** / `13.65` | **~19–20 FPS** | `80.6 мс` | **`0.9 с`** (`5,600x`) | **`40,000`** | **`10,000`** | `0 / 0` |
+| **`v0.8.0` `framegen --skip-probes`** *(Оптимум)* | DLSS Quality `720p -> 1080p` + FSR 3.1 FG 2x | **`9.79`** / `14.09` | **~20–21 FPS** (`FG: 20.8–21.0`) | **`73.6 мс`** (`-7.0 мс`) | **`0.7 с`** (`5,600x`) | **`38,500`** | **`9,500`** | `0 / 0` |
+| **`v0.8.0` `perf --fg --skip-probes`** | DLSS Balanced `626p -> 1080p` + FSR 3.1 FG 2x | **`9.45`** / `14.32` | **~19–22 FPS** (`FG: 21.6`) | `75.5 мс` | **`1.0 с`** (`5,800x`) | **`39,500`** | **`10,000`** | `0 / 0` |
+
+Что дали изменения на практике:
+- **Паузы `WAIT_RESIDENT` сократились в 15–30 раз (`22.1 с -> 0.7–1.5 с`):** [`pool::fits_free()`](crates/victory-gpu/src/pool.rs) + `VICTORY_FILL_FREE_PIECES=1` и точные лимиты 8 ГБ (`800 МБ` буферы карты, `768 МБ` резерв рендер-таргетов, `93%` лимит текстур без FG / `80%` с FG) сразу размещают **`36,000–40,000`** текстур в свободных окнах без ожидания новой памяти.
+- **Пропуск зондов (`--skip-probes`) + обход холостых RT-проходов:** снимает ещё **`-7.0 мс`** времени GPU (`80.6 -> 73.6 мс`) с чистой картинкой, освещением и детализацией персонажей.
+- **AMD FSR 3.1.6 FG на RTX 20/30:** работает стабильно под Proton + `vkd3d-proton` без единого сбойного кадра (`0` ошибок подготовки, `0` Xid).
+
+---
+
+<details>
+<summary>Ручная сборка из исходников (для разработчиков — Rust 1.98.1 + cargo-xwin)</summary>
+
+Требуются `rustup` (`1.98.1` из `rust-toolchain.toml`), `cargo-xwin`, `curl`, `python3` и Proton (`Proton-CachyOS`, `GE-Proton` или `Proton - Experimental`).
 
 ```bash
 git clone https://github.com/itzwayago/VIctory-Tux.git
@@ -38,59 +76,36 @@ cd VIctory-Tux
 
 # Кросс-сборка релизного бинарника через cargo-xwin
 ./linux/build.sh release --xwin --dest=./runtime/bin
-```
 
-### 2. Установка официальных DLL DLSS и AMD FSR 3
-
-```bash
-# Скачает подписанные DLL AMD FidelityFX SDK v2.4.0 (с проверкой SHA-256) и NVIDIA Streamline v2.14.16
+# Скачать подписанные DLL AMD FidelityFX SDK v2.4.0 и NVIDIA Streamline v2.14.16
 ./linux/fetch-upscalers.sh --all --dest=./runtime/bin
-```
 
-Убедитесь также, что в префиксе или `./runtime/bin/` лежит нативный `d3dcompiler_47.dll`:
-```bash
-WINEPREFIX=./runtime/pfx winetricks -q d3dcompiler_47
-```
-
-### 3. Прогрев кэша шейдеров (рекомендуется при первом запуске `v0.6.0`)
-
-В `v0.6.0` обновлён транслятор шейдеров, поэтому **первый запуск заново соберёт кэш**. Чтобы не ждать компиляцию на экране загрузки, можно заранее прогреть кэш командой:
-
-```bash
+# Опциональный прогрев кэша шейдеров перед запуском
 ./linux/play.sh --preload --game-dir=/путь/к/файлам
 ```
 
-### 4. Запуск и профили
+</details>
+
+---
+
+## Консольный запуск, профили и клавиши
 
 ```bash
-# Базовый профиль: Series S, вывод 1080p, DLSS Quality (720p -> 1080p), без FG (максимум базового FPS)
+# Рекомендуемый для 8 ГБ: DLSS Quality (720p -> 1080p) + FSR 3.1 FG 2x + ускорение GPU
+./linux/play.sh framegen --skip-probes --mnk --game-dir=/путь/к/файлам
+
+# Базовый профиль без FG (минимальная задержка ввода)
 ./linux/play.sh --game-dir=/путь/к/файлам
 
-# Плавная генерация кадров 2x (FSR 3 FG на RTX 20/30 и AMD, DLSS-G на RTX 40/50)
-./linux/play.sh framegen --game-dir=/путь/к/файлам
-
-# Повышенный FPS без перехода в 480p: DLSS Balanced (626p -> 1080p)
+# Повышенный масштаб GPU без мыла: DLSS Balanced (626p -> 1080p)
 ./linux/play.sh perf --game-dir=/путь/к/файлам
 
-# Максимальная разгрузка GPU: DLSS Performance (540p -> 1080p)
-./linux/play.sh perf720 --game-dir=/путь/к/файлам
-
-# 1440p Series X (рекомендуется для видеокарт 12–24 ГБ)
+# 1440p Series X (для видеокарт 12–24 ГБ) или с чётким масштабированием на 1440p-монитор
 ./linux/play.sh 1440p --game-dir=/путь/к/файлам
+./linux/play.sh framegen --sharp-1440p --game-dir=/путь/к/файлам
 ```
-
-Полезные опции:
-- `--sharp-1440p` — чёткий апскейл `1080p -> 1440p` через `gamescope -F fsr --sharpness 3` для мониторов `1440p`.
-- `--skip-probes` — дополнительно пропустить 3 вычислительных прохода зондов освещения (ускоряет GPU при включённом освещении `--lit`).
-- `--no-skip-rt-dead` — оставить включёнными холостые RT-проходы (по умолчанию отключены для прироста FPS).
-- `--sampled-evict` — опционально включить агрессивную выгрузку неиспользуемых индексных текстур (по умолчанию выключена из-за риска мерцания листвы).
-- `--mnk` — включить мышь и клавиатуру (`bindings.ini`).
-- `--face-fix` — вернуть вычислительный проход `02384a60fda6f2d0` (улучшает прорисовку деталей/лиц ценой нагрузки на GPU).
-- `--dlss=quality|balanced|performance|off`, `--dlss-preset=k|auto` — ручной выбор режима/пресета DLSS.
-- `--fg` / `--no-fg` — явное включение или отключение генерации кадров.
-- `--dry-run` — показать итоговые пути и переменные окружения без запуска игры.
 
 ### Горячие клавиши внутри игры
 
-- **`F1`** — меню настроек (`<runtime>/victory-settings.txt`, включая редактор клавиш).
+- **`F1`** — меню настроек (`<runtime>/victory-settings.txt`, включая редактор клавиш `bindings.ini`).
 - **`F3`** — панель FPS, времени кадра GPU/CPU и статистики памяти.

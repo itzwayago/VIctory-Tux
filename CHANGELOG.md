@@ -2,6 +2,21 @@
 
 All notable changes to **VIctory-Tux** are documented in this file.
 
+## [v0.8.0] - 2026-11-30
+
+### Highlights
+- **One-Command Linux Installer ([`linux/install.sh`](linux/install.sh)):**
+  - Supports both `curl -fsSL .../linux/install.sh | bash` bootstrap and cloned checkouts without requiring a local Rust toolchain.
+  - Downloads the latest `victory.exe` release binary from GitHub Releases (verified Windows PE executable), fetches AMD FidelityFX SDK v2.4.0 and NVIDIA Streamline v2.14.16 DLLs via `linux/fetch-upscalers.sh`, checks Proton and `d3dcompiler_47.dll`, and installs `~/.local/share/applications/victory-tux.desktop`.
+- **Native Linux GUI Launcher ([`linux/launcher.sh`](linux/launcher.sh), [`linux/victory-launcher.py`](linux/victory-launcher.py)):**
+  - Dark-themed PySide6 interface (with PyQt6 and tkinter fallbacks) auto-detecting GPU, VRAM, PCIe `BAR1`, CPU threads/RAM, and installed Proton builds.
+  - Provides 5 clickable profile cards (`framegen`, `perf`, `balanced`, `1440p`, `safe`), upscaler/FG selectors, toggles (`--skip-probes`, `--sharp-1440p`, `--mnk`, `--rt`, `--sampled-evict`, `--face-fix`, MangoHud, Gamescope), live readiness pills, `victory.exe` updater, one-click upscaler fetcher, shader preloader, built-in `bindings.ini` editor, dry-run inspection, persistent JSON state (`<runtime>/launcher-ui.json`), and a live streaming log console.
+- **Proton Auto-Detection Upgrade ([`linux/play.sh`](linux/play.sh)):**
+  - Extended automatic Proton lookup beyond `proton-cachyos*` / `GE-Proton*` to fall back cleanly to standard Steam `Proton - Experimental` and `Proton *` installations out of the box.
+- **Updated Benchmark Parser ([`tools/bench_parse.py`](tools/bench_parse.py)) & CI:**
+  - Added full parsing for `v2026.11.29.05` telemetry lines (`memory now:`, `the texture queue's room:`, `fits_free`, `held back for room`, `DLSS per frame:`, `FSR 3 frame generation:`).
+  - Added `linux/install.sh`, `linux/launcher.sh`, and `linux/victory-launcher.py` syntax checks to [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and updated READMEs/guides with verified RTX 2060 SUPER 8 GB live benchmarks (`WAIT_RESIDENT` down from `22.1 s` to `0.7–1.5 s`, `36,000–40,000` textures admitted via `fits_free`, `~20–21 FPS` presented with FSR 3.1.6 FG 2x and `--skip-probes`).
+
 ## [v0.7.0] - 2026-11-30
 
 ### Highlights

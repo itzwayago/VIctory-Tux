@@ -41,7 +41,7 @@ jobs:
         run: cargo test -p victory-formats -p victory-shader -p victory-pipeline --locked
 
       - name: Shell script syntax check
-        run: bash -n linux/play.sh linux/build.sh linux/fetch-tables.sh linux/fetch-upscalers.sh
+        run: bash -n linux/play.sh linux/build.sh linux/fetch-tables.sh linux/fetch-upscalers.sh linux/install.sh linux/launcher.sh
 
       - name: Python tooling syntax check
-        run: python3 -m py_compile tools/bench_parse.py tools/test_helper.py
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile tools/bench_parse.py tools/test_helper.py linux/victory-launcher.py

@@ -31,7 +31,8 @@ FRAME_RE = re.compile(
     r"(?P<gpu_ms>\d+(?:\.\d+)?) on the GPU;\s*"
     r"(?P<copyback_ms>\d+(?:\.\d+)?) copying back (?P<copyback_mb>\d+(?:\.\d+)?) MB\),\s*"
     r"(?P<draws>\d+) draws/frame,\s*"
-    r"dropped (?P<dropped_pipe>\d+) without a host pipeline \((?P<being_made>\d+) being made\) and (?P<dropped_ind>\d+) indirect;"
+    r"dropped (?P<dropped_pipe>\d+) (?:without a host pipeline|draws or dispatches) \((?P<being_made>\d+) being made\) and (?P<dropped_ind>\d+) indirect"
+    r"(?:\s*\((?P<dropped_rt>\d+) of all these left out on purpose:[^)]*\))?;"
 )
 
 TEX_PICKED_RE = re.compile(
@@ -126,6 +127,29 @@ BARRIERS_RE = re.compile(
 )
 SECTION_VIEWS_RE = re.compile(r"section_views_seen=(?P<seen>true|false)")
 NV_XID_RE = re.compile(r"\bNVRM\b|\bXid\s*\(PCI|\bXid[:\s]+\d+")
+MEM_NOW_RE = re.compile(
+    r"memory now: committed (?P<committed>\d+) MB, the card's own (?P<used>\d+) MB in use of a budget of (?P<budget>\d+) MB, "
+    r"the PC's shared with the card (?P<shared>\d+) MB in use"
+)
+TEX_ROOM_RE = re.compile(
+    r"the texture queue's room:\s*(?P<in_use>\d+) MB in use - (?P<free_mb>\d+) MB free in texture blocks .*?"
+    r"against a line of (?P<line_mb>\d+) MB \((?P<pct>\d+(?:\.\d+)?) % of a budget of (?P<budget_mb>\d+) MB"
+)
+FITS_FREE_RE = re.compile(
+    r"a texture is made in a free piece of the blocks although the card has no room for new ones so_far=(?P<so_far>\d+)"
+)
+HELD_BACK_RE = re.compile(r"(?P<held>\d+) held back for room")
+DLSS_FRAME_RE = re.compile(
+    r"DLSS per frame:\s*(?P<per_frame>\d+(?:\.\d+)?) upscalings by DLSS,\s*(?P<failed>\d+(?:\.\d+)?) failed.*?"
+    r"\((?P<total>\d+) by DLSS so far\)"
+)
+FSR_FG_RE = re.compile(
+    r"FSR 3 frame generation:\s*(?P<on>\d+) presents with it on[^,]*,\s*(?P<off>\d+) off,\s*(?P<failed>\d+) prepare dispatches failed"
+)
+UPSCALING_CFG_RE = re.compile(r"^\s*upscaling\s+(?P<desc>.+)$")
+DISPLAY_RECT_RE = re.compile(r"display=\[(?P<w>\d+),\s*(?P<h>\d+)\]")
+SCALE_PAREN_RE = re.compile(r"scale \((?P<scale>\d+(?:\.\d+)?)\)")
+BACK_BUF_RECT_RE = re.compile(r"back_buffer=\[(?P<w>\d+),\s*(?P<h>\d+)\]")
 
 
 def parse_ts(line: str) -> Optional[float]:
@@ -183,12 +207,20 @@ def parse_log(path: str, min_draws: int = 500, steady_skip: int = 2) -> Dict[str
         "vram_budget_init_mb": None,
         "vram_budget_min_mb": None,
         "vram_used_peak_mb": 0,
+        "vram_shared_peak_mb": 0,
         "card_copies_peak_mb": 0,
         "buffers_turned_down": 0,
         "wait_resident_times": 0,
         "wait_resident_total_ms": 0.0,
         "wait_resident_max_ms": 0.0,
         "no_room_reuploads": 0,
+        "fits_free_textures": 0,
+        "held_back_peak": 0,
+        "held_back_last": None,
+        "dlss_total": 0,
+        "fg_presents_on_total": 0,
+        "fg_prepare_failed_total": 0,
+        "fg_active": False,
         "tex_blocks_free_peak_mb": 0,
         "tex_blocks_free_last_mb": 0,
         "port_cbv_in_place_last": None,
@@ -246,6 +278,27 @@ def parse_log(path: str, min_draws: int = 500, steady_skip: int = 2) -> Dict[str
                         meta["vram_budget_init_mb"] = b
                     meta["vram_budget_min_mb"] = b if meta["vram_budget_min_mb"] is None else min(meta["vram_budget_min_mb"], b)
                     meta["vram_used_peak_mb"] = max(meta["vram_used_peak_mb"], u)
+            elif "memory now:" in line:
+                m = MEM_NOW_RE.search(line)
+                if m:
+                    b, u, sh = int(m.group("budget")), int(m.group("used")), int(m.group("shared"))
+                    if meta["vram_budget_init_mb"] is None:
+                        meta["vram_budget_init_mb"] = b
+                    meta["vram_budget_min_mb"] = b if meta["vram_budget_min_mb"] is None else min(meta["vram_budget_min_mb"], b)
+                    meta["vram_used_peak_mb"] = max(meta["vram_used_peak_mb"], u)
+                    meta["vram_shared_peak_mb"] = max(meta["vram_shared_peak_mb"], sh)
+            elif "the texture queue's room:" in line:
+                m = TEX_ROOM_RE.search(line)
+                if m:
+                    fmb = int(m.group("free_mb"))
+                    bmb = int(m.group("budget_mb"))
+                    umb = int(m.group("in_use"))
+                    if meta["vram_budget_init_mb"] is None:
+                        meta["vram_budget_init_mb"] = bmb
+                    meta["vram_budget_min_mb"] = bmb if meta["vram_budget_min_mb"] is None else min(meta["vram_budget_min_mb"], bmb)
+                    meta["vram_used_peak_mb"] = max(meta["vram_used_peak_mb"], umb)
+                    meta["tex_blocks_free_peak_mb"] = max(meta["tex_blocks_free_peak_mb"], fmb)
+                    meta["tex_blocks_free_last_mb"] = fmb
             elif "no card copy for a title buffer" in line:
                 m = VRAM_REFUSED_RE.search(line)
                 if m:
@@ -259,10 +312,45 @@ def parse_log(path: str, min_draws: int = 500, steady_skip: int = 2) -> Dict[str
                     meta["wait_resident_times"] = max(meta["wait_resident_times"], int(m.group("times")))
                     meta["wait_resident_total_ms"] = max(meta["wait_resident_total_ms"], float(m.group("ms")))
                     meta["wait_resident_max_ms"] = max(meta["wait_resident_max_ms"], float(m.group("max_ms")))
+            elif "a texture is made in a free piece of the blocks" in line:
+                m = FITS_FREE_RE.search(line)
+                if m:
+                    meta["fits_free_textures"] = max(meta["fits_free_textures"], int(m.group("so_far")))
             elif "although the card has no room for new ones" in line:
                 m = NO_ROOM_RE.search(line)
                 if m:
                     meta["no_room_reuploads"] = max(meta["no_room_reuploads"], int(m.group("so_far")))
+            elif "held back for room" in line:
+                m = HELD_BACK_RE.search(line)
+                if m:
+                    hb = int(m.group("held"))
+                    meta["held_back_peak"] = max(meta["held_back_peak"], hb)
+                    meta["held_back_last"] = hb
+            elif "DLSS per frame:" in line:
+                m = DLSS_FRAME_RE.search(line)
+                if m:
+                    meta["dlss_total"] = max(meta["dlss_total"], int(m.group("total")))
+            elif "FSR 3 frame generation:" in line:
+                m = FSR_FG_RE.search(line)
+                if m:
+                    on = int(m.group("on"))
+                    failed = int(m.group("failed"))
+                    meta["fg_presents_on_total"] += on
+                    meta["fg_prepare_failed_total"] += failed
+                    if on > 0:
+                        meta["fg_active"] = True
+            elif meta["upscaler"] is None and UPSCALING_CFG_RE.match(line):
+                m = UPSCALING_CFG_RE.match(line)
+                if m:
+                    desc = m.group("desc").strip()
+                    meta["upscaler"] = desc
+                    ms = SCALE_PAREN_RE.search(desc)
+                    if ms and meta["render_scale"] is None:
+                        meta["render_scale"] = ms.group("scale")
+            elif meta["output"] is None and ("display=[" in line or "back_buffer=[" in line):
+                m = DISPLAY_RECT_RE.search(line) or BACK_BUF_RECT_RE.search(line)
+                if m:
+                    meta["output"] = f"{m.group('w')}x{m.group('h')}"
             elif "MB of texture blocks free" in line:
                 m = TEX_FREE_BLOCKS_RE.search(line)
                 if m:
@@ -654,14 +742,20 @@ def print_report(r: Dict[str, Any]) -> None:
         )
     print(
         f"VRAM/Mem: budget init={fmt(m['vram_budget_init_mb'], ' MB')}, min={fmt(m['vram_budget_min_mb'], ' MB')}, "
-        f"used peak={m['vram_used_peak_mb']} MB | card_copies peak={m['card_copies_peak_mb']} MB | "
-        f"buffers refused={m['buffers_turned_down']}"
+        f"used peak={m['vram_used_peak_mb']} MB, shared peak={m['vram_shared_peak_mb']} MB | "
+        f"card_copies peak={m['card_copies_peak_mb']} MB | buffers refused={m['buffers_turned_down']}"
     )
     print(
         f"Waits/Limits: WAIT_RESIDENT={m['wait_resident_times']}x / {m['wait_resident_total_ms']:.1f} ms "
         f"(max {m['wait_resident_max_ms']:.1f} ms) | no-room reuploads={m['no_room_reuploads']} | "
+        f"fits_free={m['fits_free_textures']} | held_back(peak/last)={m['held_back_peak']}/{fmt(m['held_back_last'])} | "
         f"tex_blocks_free peak/last={m['tex_blocks_free_peak_mb']}/{m['tex_blocks_free_last_mb']} MB"
     )
+    if m["dlss_total"] or m["fg_active"] or m["fg_presents_on_total"]:
+        print(
+            f"Upscale/FG: DLSS total={m['dlss_total']} | "
+            f"FSR3 FG presents(on/failed)={m['fg_presents_on_total']}/{m['fg_prepare_failed_total']}"
+        )
     if m["port_cbv_in_place_last"] is not None or m["section_views_seen"] is not None:
         print(
             f"Ports/CBV: section_views_seen={m['section_views_seen']} | "
@@ -727,7 +821,7 @@ def print_compare(a: Dict[str, Any], b: Dict[str, Any]) -> None:
 
 
 def print_markdown_table(results: List[Dict[str, Any]]) -> None:
-    print("| Log | Output / Scale | FPS avg / med / 1% (steady) | Frame ms (med) | prep (cop / desc:ask) | GPU/settle | copyback | WAIT_RES | Tex peak->end | Errors |")
+    print("| Log | Output / Scale | FPS avg / med / 1% (steady) | Frame ms (med) | prep (cop / desc:ask) | GPU/settle | WAIT_RES | fits_free / FG | Tex peak->end | Errors |")
     print("|---|---|---|---|---|---|---|---|---|---|")
     for r in results:
         m = r["meta"]
@@ -737,13 +831,14 @@ def print_markdown_table(results: List[Dict[str, Any]]) -> None:
         fps_str = f"**{g.get('fps_avg','-')}** / {g.get('fps_median','-')} / {g.get('fps_1pct_low','-')}" if g.get("samples") else "-"
         prep_str = f"{g.get('prep_ms','-')} ({g.get('copies_ms','-')} / {g.get('desc_ms','-')}:{g.get('desc_ask_ms','-')})" if g.get("samples") else "-"
         wr = f"{m['wait_resident_total_ms']/1000.0:.1f}s ({m['wait_resident_times']}x)" if m["wait_resident_times"] else "0s"
+        ff_fg = f"{m['fits_free_textures']} / {'on' if m['fg_active'] else 'off'}"
         tx_str = f"{tx.get('d3_peak_waiting','-')}->{tx.get('d3_end_waiting','-')}" if tx else "-"
         err_cnt = er["xid_or_nvrm"] + er["device_lost_or_dred"] + er["panic"] + er["unhandled_exc"]
         err_str = "0" if err_cnt == 0 else f"ERR={err_cnt}"
         print(
-            f"| `{m['file']}` | {m['output']} ({m['render_scale']}) | {fps_str} | "
+            f"| `{m['file']}` | {fmt(m['output'])} ({fmt(m['render_scale'])}) | {fps_str} | "
             f"{g.get('ms_median','-')} ms | {prep_str} | {g.get('settles_ms','-')} ms | "
-            f"{g.get('copyback_ms','-')} ms | {wr} | {tx_str} | {err_str} |"
+            f"{wr} | {ff_fg} | {tx_str} | {err_str} |"
         )
 
 

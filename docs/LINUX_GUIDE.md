@@ -1,12 +1,24 @@
-# Linux & GPU Tuning Guide (`v0.7.0`)
+# Linux & GPU Tuning Guide (`v0.8.0`)
 
-This guide documents all Linux-specific settings, driver workarounds, Proton/Wine setup steps, and 8 GB NVIDIA optimizations used in **VIctory-Tux `v0.7.0`** (synced onto **`VIctory-NVIDIA v2026.11.29.05`**).
+This guide documents installation, the graphical launcher, driver workarounds, Proton/Wine setup steps, and verified 8 GB NVIDIA optimizations in **VIctory-Tux `v0.8.0`** (synced onto **`VIctory-NVIDIA v2026.11.29.05`**).
+
+---
+
+## 0. One-Command Install & GUI Launcher
+
+Run from a terminal to install the latest prebuilt `victory.exe`, fetch verified FSR 3.1 / DLSS DLLs, verify `d3dcompiler_47`, and add a desktop menu entry:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/itzwayago/VIctory-Tux/main/linux/install.sh | bash
+```
+
+Then open **`VIctory-Tux Launcher`** from your application menu or run `./linux/launcher.sh` to pick profiles (`framegen` recommended for 8 GB), toggle `--skip-probes` / `--sharp-1440p` / `--mnk`, inspect readiness pills, update `victory.exe`, edit `bindings.ini`, and view live launch logs.
 
 ---
 
 ## 1. Proton, Wineserver & Prefix Setup
 
-### Recommended Proton: `Proton-CachyOS (x86_64_v3)`
+### Recommended Proton: `Proton-CachyOS (x86_64_v3)` (`Proton - Experimental` supported automatically)
 1. **`ntsync` synchronization (`PROTON_USE_NTSYNC=1`):** Replaces socket round-trips for multi-threaded synchronization inside Wine with kernel-level `ntsync` primitives.
 2. **`wineserver` mapped-view `rbtree` (`CachyOS/wine-cachyos#50`):** Avoids linear virtual-memory view traversal bottlenecks present in unpatched Wine when thousands of mappings are active.
 3. **Use `x86_64_v3` on Rocket Lake (Intel 11th Gen):** Avoid AVX-512 builds (`v4-llvm`) on consumer Intel 11th Gen CPUs, which trigger frequency throttling in mixed workloads (`-8%` FPS measured vs `x86_64_v3`).

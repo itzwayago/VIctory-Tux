@@ -284,7 +284,14 @@ resolve_proton_root() {
       "$BASE/proton-cachyos-nightly" \
       "$WORKSPACE_ROOT/proton-cachyos-nightly" \
       "$HOME"/.local/share/Steam/compatibilitytools.d/proton-cachyos* \
-      "$HOME"/.local/share/Steam/compatibilitytools.d/GE-Proton*; do
+      "$HOME"/.steam/root/compatibilitytools.d/proton-cachyos* \
+      "$HOME"/.local/share/Steam/compatibilitytools.d/GE-Proton* \
+      "$HOME"/.steam/root/compatibilitytools.d/GE-Proton* \
+      "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
+      "$HOME/.steam/steam/steamapps/common/Proton - Experimental" \
+      "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Proton - Experimental" \
+      "$HOME"/.local/share/Steam/steamapps/common/Proton* \
+      "$HOME"/.steam/steam/steamapps/common/Proton*; do
       if [ -x "$cand/files/bin/wine" ] || [ -x "$cand/bin/wine" ]; then
         echo "$cand"
         return 0
