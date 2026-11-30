@@ -1,6 +1,6 @@
 # VIctory-Tux (Русская версия)
 
-**Linux-редакция [VIctory](https://github.com/trustno1-coder/VIctory-NVIDIA) для Wine / Proton + `vkd3d-proton`, синхронизированная с `VIctory-NVIDIA v2026.11.29.03` (`490+` PR) и оптимизированная под видеокарты NVIDIA 8+ ГБ и AMD RADV.**
+**Linux-редакция [VIctory](https://github.com/trustno1-coder/VIctory-NVIDIA) для Wine / Proton + `vkd3d-proton`, синхронизированная с `VIctory-NVIDIA v2026.11.29.05` и оптимизированная под видеокарты NVIDIA 8+ ГБ и AMD RADV.**
 
 > [English README](README.md) · [Руководство по Linux](docs/LINUX_GUIDE.md) · [История изменений](CHANGELOG.md) · [Отброшенные флаги](docs/REJECTED.md) · [Благодарности](CREDITS.md)
 
@@ -8,23 +8,21 @@
 
 ---
 
-## Что нового в `v0.6.0`
+## Что нового в `v0.7.0`
 
-Релиз `v0.6.0` полностью переведён на актуальную кодовую базу **`VIctory-NVIDIA v2026.11.29.03`** (свыше 490 принятых улучшений от 170+ контрибьюторов) с сохранением всех проверенных Linux-исправлений:
+Релиз `v0.7.0` переведён на **`VIctory-NVIDIA v2026.11.29.05`** (без изменений в `victory-shader`, поэтому существующий кэш шейдеров от `v0.6.0` подхватывается сразу без повторной компиляции) и точечно решает две главные проблемы по телеметрии 8 ГБ NVIDIA:
 
-1. **Меню настроек `F1` и панель телеметрии `F3` прямо в игре:** настройки сохраняются в `<runtime>/victory-settings.txt` и применяются при каждом запуске через `linux/play.sh`.
-2. **Мышь и клавиатура (`--mnk`):** полноценное управление через `bindings.ini` (редактируется прямо из меню `F1`).
-3. **AMD FSR 3 Frame Generation 2× (`framegen` / `--fg`) и NVIDIA DLSS:**
-   - На **RTX 20 / 30 и AMD** автоматически подключается связка **NVIDIA DLSS Super Resolution** (`quality` `720p -> 1080p`) + **AMD FSR 3.1.6 Frame Generation 2×** (`VICTORY_FSR_FRAMEGEN=1`, `VICTORY_FRAMEGEN_X=2`).
-   - На **RTX 40 / 50** автоматически включается **DLSS Frame Generation** (`VICTORY_FRAMEGEN=1`), если в `<runtime>/bin/dlss/` есть `sl.dlss_g.dll`.
-4. **Чистая графика без мыла, мерцаний и зависаний:**
-   - Гибридный `VICTORY_WAVE_FOLDED` из `v2026.11.29.03` не забивает 8 ГБ видеопамяти лишними регистрами.
-   - `VICTORY_SOFT_VIEWS=copies`, `VICTORY_WC_NO_BACK=1`, `VICTORY_BVH_MISS=1`, `VICTORY_NAN_SCRUB=1`, `VICTORY_EARLY_DEPTH=1` и `VICTORY_STREAMLINE_PRESENT=1` убирают фиолетовые засветы, чёрные пятна, мерцание листвы и вылеты.
-   - Убрана устаревшая заглушка `VICTORY_MEMORY_CARD_MB=2048` — текстурный пул теперь управляется динамическим пакером бюджета (`VICTORY_ALLOCATOR_TRIM=1`, `VICTORY_BUDGET_PACK=1`, `VICTORY_SLOT_EVICT=1`) без бесконечного мыла и очередей `no room`.
-5. **Защита от OOM на Linux (8 ГБ NVIDIA и малый BAR1 256 МиБ):**
-   - Отключены проблемные на `620.x` расширения Vulkan (`VK_NV_raw_access_chains`, `VK_EXT_descriptor_heap`) + включён `no_descriptor_heap`.
-   - `no_upload_hvv` включается только при ReBAR (`BAR1 > 512 МиБ`), не переполняя системную память на RTX 2060 SUPER.
-   - Настроен лимит буферов и окон копирования (`VICTORY_CARD_BUFFERS_MIN_KB=256`, `VICTORY_CARD_BUFFERS_MB=1024`, `VICTORY_WINDOW_KB=1024`, `VICTORY_DYNAMIC_SLOTS=393216`).
+1. **Прирост FPS и разгрузка GPU/CPU (`v2026.11.29.05` + отключение холостых RT-проходов):**
+   - По умолчанию включены `VICTORY_RT_SKIP_DEAD=1` и `VICTORY_RT_SKIP_GATHER_COPY=1` (при выключенном `--rt`), убирающие холостой скиннинг BVH, генерацию геометрии волос под BVH, трассировку лучей и `CS_Primary_GatherCopy`. Опция `--skip-probes` дополнительно пропускает 3 вычислительных прохода зондов освещения.
+   - Интегрированы 10 апстримных ускорений CPU/write-watch/copy + `VICTORY_DUE_INDEX=1` (быстрая индексация очереди текстур) и `VICTORY_FILL_TITLE=1`.
+2. **Борьба с мылом на 8 ГБ (`pool::fits_free()` и настройка лимитов VRAM):**
+   - Добавлен `VICTORY_FILL_FREE_PIECES=1`: текстуры допускаются в уже выделенные свободные промежутки занятых блоков памяти без дополнительного расхода VRAM.
+   - Сбалансированы пороги для 8 ГБ: `VICTORY_CARD_BUFFERS_MB=800`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768`, `VICTORY_TEXTURE_ROOM_PERCENT=93` (при FG остаётся `80`), что убирает ложные блокировки `no room`.
+   - Опция `--sharp-1440p` включает чёткое масштабирование `gamescope -F fsr --sharpness 3` для мониторов `1440p`.
+3. **Меню настроек `F1` и панель телеметрии `F3` прямо в игре:** настройки сохраняются в `<runtime>/victory-settings.txt` и применяются при каждом запуске через `linux/play.sh`.
+4. **Мышь и клавиатура (`--mnk`):** полноценное управление через `bindings.ini` (редактируется прямо из меню `F1`).
+5. **AMD FSR 3 Frame Generation 2× (`framegen` / `--fg`) и NVIDIA DLSS:** на **RTX 20 / 30 и AMD** автоматически подключается связка **NVIDIA DLSS Super Resolution** (`quality` `720p -> 1080p`) + **AMD FSR 3.1.6 Frame Generation 2×**, на **RTX 40 / 50** — **DLSS Frame Generation**.
+6. **Защита от OOM на Linux (8 ГБ NVIDIA и малый BAR1 256 МиБ):** отключены проблемные на `620.x` расширения Vulkan (`VK_NV_raw_access_chains`, `VK_EXT_descriptor_heap`) + `no_descriptor_heap`, `no_upload_hvv` включается только при `BAR1 > 512 МиБ`, настроены окна буферов (`MIN_KB=256`, `WINDOW_KB=1024`, `DYNAMIC_SLOTS=393216`).
 
 ---
 
@@ -82,6 +80,10 @@ WINEPREFIX=./runtime/pfx winetricks -q d3dcompiler_47
 ```
 
 Полезные опции:
+- `--sharp-1440p` — чёткий апскейл `1080p -> 1440p` через `gamescope -F fsr --sharpness 3` для мониторов `1440p`.
+- `--skip-probes` — дополнительно пропустить 3 вычислительных прохода зондов освещения (ускоряет GPU при включённом освещении `--lit`).
+- `--no-skip-rt-dead` — оставить включёнными холостые RT-проходы (по умолчанию отключены для прироста FPS).
+- `--sampled-evict` — опционально включить агрессивную выгрузку неиспользуемых индексных текстур (по умолчанию выключена из-за риска мерцания листвы).
 - `--mnk` — включить мышь и клавиатуру (`bindings.ini`).
 - `--face-fix` — вернуть вычислительный проход `02384a60fda6f2d0` (улучшает прорисовку деталей/лиц ценой нагрузки на GPU).
 - `--dlss=quality|balanced|performance|off`, `--dlss-preset=k|auto` — ручной выбор режима/пресета DLSS.

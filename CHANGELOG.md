@@ -2,6 +2,22 @@
 
 All notable changes to **VIctory-Tux** are documented in this file.
 
+## [v0.7.0] - 2026-11-30
+
+### Highlights
+- **Synchronized onto `trustno1-coder/VIctory-NVIDIA v2026.11.29.05` (`41adb551`):**
+  - Pulls 10 community CPU/write-watch/copy speedup PRs (`VICTORY_REFUSED_KEEP`, split write-watch coalescing, single-pass `ask_once`, parallel small host copies, SSE2 small copy optimization, `RemapQueue` burst compaction, lock/alloc reductions in `shadow.rs`).
+  - Includes upstream's `#3156` preload fix (short used-pipeline lists `< 1,000` no longer skip warming the full pipeline cache), XMem 8 GiB virtual-window spare reserve, and ultrawide/non-1440p monitor startup crash fix (`0ba02ea2`).
+  - **Zero shader-cache invalidation:** keeps `crates/victory-shader/` identical to `v0.6.0` so existing preloaded caches run immediately without rebuilding.
+- **GPU & CPU Frame-Time Reduction (Addressing `11 FPS` Bottleneck):**
+  - Enabled **`VICTORY_RT_SKIP_DEAD=1`** and **`VICTORY_RT_SKIP_GATHER_COPY=1`** by default when `--rt` is off (`--no-skip-rt-dead` disables): skips unused ray-tracing skinning (`CSComputeSkinning*`), hair BVH prep (`CSGenerateHairVB`), BVH probe/reflection traces, and `CS_Primary_GatherCopy` work that burned GPU time with no active BVH builder.
+  - Enabled **`VICTORY_DUE_INDEX=1`** (`O(due)` bucketed texture queue indexing) and **`VICTORY_FILL_TITLE=1`** (avoids GPU flight stalls on small title-written upload fills).
+  - Added opt-in **`--skip-probes`** flag (skips 3 additional indirect light-probe compute passes when `--lit` is active and `--rt` is off).
+- **8 GB VRAM Texture Admission & Sharpness Fix (Addressing `no room` Stalls & Blurry Surfaces):**
+  - Added [`pool::fits_free()`](crates/victory-gpu/src/pool.rs) and **`VICTORY_FILL_FREE_PIECES=1`** in [`crates/victory-gpu/src/draw.rs`](crates/victory-gpu/src/draw.rs): admits textures that fit inside ripe free gaps of already-occupied 64 MiB blocks even when over the room line (`0` extra VRAM allocated).
+  - Calibrated `nvidia-8gb` / `amd <= 9000 MiB` limits to real 8 GB usage: `VICTORY_CARD_BUFFERS_MB=800` (down from `1024`), `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768` (down from `1024`), and `VICTORY_TEXTURE_ROOM_PERCENT=93` (`80` when Frame Generation is enabled), eliminating the ~`300 MB` phantom buffer reserve and ~`6,685` held-back texture uploads per 5 s window observed in `v0.6.0`.
+  - Added **`--sharp-1440p`** (`gamescope -F fsr --sharpness 3` `1080p -> 1440p`) and **`--sampled-evict`** opt-in flags.
+
 ## [v0.6.0] - 2026-11-30
 
 ### Highlights

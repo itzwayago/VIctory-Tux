@@ -4,7 +4,7 @@
 
 ## Upstream Foundation
 
-- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** *(current base since `v0.6.0`, synced at **`v2026.11.29.03`**, 490+ merged pull requests from 170+ contributors)*:
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** *(current base since `v0.6.0`, synced at **`v2026.11.29.05`**, 500+ merged pull requests from 170+ contributors)*:
   - **Hybrid Wave64/Wave32 shader folding** (`VICTORY_WAVE_FOLDED` selector), translator correctness fixes (`VICTORY_SOFT_VIEWS=copies`, `VICTORY_BVH_MISS`, `VICTORY_NAN_SCRUB`, `VICTORY_EARLY_DEPTH`), and shader/pipeline preloading (`victory preload`, `victory warm`).
   - **NVIDIA Streamline DLSS Super Resolution & DLSS Frame Generation**, plus **AMD FidelityFX FSR 3.1.6 Frame Generation 2×** for RTX 20/30 & AMD GPUs.
   - **In-game `F1` settings overlay & `F3` live telemetry HUD** (`victory-settings.txt` persistence).
@@ -12,7 +12,8 @@
   - **ItsMK1** (`VIctory-MnK-patches`, GPL-3.0) — Mouse & Keyboard support and `bindings.ini` keybind integration.
 - **[Marvisak/VIctory](https://github.com/Marvisak/VIctory) and core contributors** — Original runtime: loader, HLE services, Direct3D 12 host back end, and DXIL shader recompiler.
 - **Additional ecosystem forks whose ideas and discoveries shaped earlier milestones (`v0.1.0`–`v0.5.x`):**
-  - **[DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox)** — 8 GB window/card sizing research, Linux Proton findings, and `wave_wide` analysis.
+  - **[DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox)** — `fits_free` free-piece texture admission idea, `768 MB` targets room calibration, `-SkipRayWork` dead-RT pass discovery, 8 GB window/card sizing, and Linux Proton findings.
+  - **[Dathinel/victory-4gb](https://github.com/Dathinel/victory-4gb)** — `VICTORY_FILL_TITLE=1` write-watch latency measurements, `rt_work_off` profiling, and light-probe compute pass measurements.
   - **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)** — Early relay stage 2 (`VICTORY_FETCH_CHECK`), `VirtualQuery` hole workarounds, `CARDS_ROOM_FOR_TARGETS_MB` measurements, and null pipeline library compatibility for `vkd3d-proton`.
   - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**, **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**, **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** — Ambient fill, pipeline workers, facial/16-bit fixes, and ray-tracing structure tooling.
 

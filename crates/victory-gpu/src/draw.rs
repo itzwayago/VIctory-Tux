@@ -1325,6 +1325,18 @@ fn reupload_when_full() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a texture picked by index that fits in a ripe free range of an
+/// already-occupied texture block is admitted while the card is over its
+/// room line (`VICTORY_FILL_FREE_PIECES=0`: refused).
+fn fill_free_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_FREE_PIECES").is_none_or(|v| v != "0"))
+}
+
+/// Textures picked by index admitted into free pieces of existing blocks
+/// while the card was over its room line, since the start.
+static HEAP_TEXTURES_IN_FREE_PIECES: AtomicU64 = AtomicU64::new(0);
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -4320,7 +4332,22 @@ impl State {
             if !room && is_texture {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
-                if !has_its_texture {
+                let fits_free = !has_its_texture
+                    && fill_free_pieces()
+                    && placed_len > 0
+                    && crate::pool::fits_free(placed_len.next_multiple_of(64 << 10));
+                if fits_free {
+                    let n = HEAP_TEXTURES_IN_FREE_PIECES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            bytes = placed_len,
+                            "a texture is made in a free piece of the blocks although the card has no room for new ones"
+                        );
+                    }
+                }
+                if !has_its_texture && !fits_free {
                     // A slot with no host texture at all is the black face:
                     // `reupload_when_full` cannot help it. Admit a bounded
                     // number of first uploads just over the line, up to the
@@ -4360,7 +4387,7 @@ impl State {
                             "a first host texture was admitted just over the room line (black face fix)"
                         );
                     }
-                } else {
+                } else if has_its_texture {
                     let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n.is_multiple_of(500) {
                         tracing::info!(

@@ -270,6 +270,10 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    fn has_aligned(&self, len: u64, align: u64) -> bool {
+        self.0.iter().any(|(&start, &size)| start.next_multiple_of(align) + len <= start + size)
+    }
 }
 
 /// A part of a block.
@@ -539,6 +543,14 @@ impl<B: Clone> Pool<B> {
         }
         n
     }
+
+    /// Whether any already-occupied, ripe block has an aligned free range of at least `len` bytes.
+    fn has_ripe_free_piece(&self, len: u64, align: u64, ripe: Ripe) -> bool {
+        if len == 0 || len > BLOCK / 2 {
+            return false;
+        }
+        self.blocks.iter().flatten().filter(|b| ripe.is(b) && b.held > 0).any(|b| b.free.has_aligned(len, align))
+    }
 }
 
 /// Whether a piece is cut from the fullest block that has room for it
@@ -711,6 +723,20 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.
 pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).free_bytes + lock(&SMALL).free_bytes
+}
+
+/// Whether a texture of `len` bytes (64 KiB aligned) fits in a ripe free range
+/// of an already-occupied texture block (not an empty spare block): placing it
+/// there consumes zero additional VRAM from the card.
+pub(crate) fn fits_free(len: u64) -> bool {
+    const ALIGN: u64 = 64 << 10;
+    if len == 0 || len > BLOCK / 2 {
+        return false;
+    }
+    let ripe = Ripe::now();
+    let mut pool = lock(&TEXTURES);
+    pool.rested(now());
+    pool.has_ripe_free_piece(len, ALIGN, ripe)
 }
 
 /// The widest free range of the texture blocks now (both pools): a texture no
@@ -2185,5 +2211,26 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn has_ripe_free_piece_requires_occupied_ripe_block_within_cap() {
+        const ALIGN: u64 = 64 << 10;
+        let ripe = Ripe { started: 10, finished: 5, ahead: 1 };
+        let mut pool = Pool::new(2);
+        // Empty spare block (`held == 0`, `made <= finished`) must not count as an occupied free-piece donor.
+        let i0 = pool.add((), 1);
+        assert!(!pool.has_ripe_free_piece(ALIGN, ALIGN, ripe));
+        // Occupied unripe block (`made > finished`) must not match.
+        let i1 = pool.add((), 6);
+        let start1 = pool.blocks[i1].as_mut().unwrap().free.take(ALIGN, ALIGN).unwrap();
+        let _ = pool.taken(i1, start1, ALIGN, Ripe::ALL).unwrap();
+        assert!(!pool.has_ripe_free_piece(ALIGN, ALIGN, ripe));
+        // Occupy block 0 (`made <= finished`, `held > 0`): aligned gap fits up to BLOCK / 2, rejects > BLOCK / 2.
+        let start0 = pool.blocks[i0].as_mut().unwrap().free.take(ALIGN, ALIGN).unwrap();
+        let _ = pool.taken(i0, start0, ALIGN, ripe).unwrap();
+        assert!(pool.has_ripe_free_piece(ALIGN, ALIGN, ripe));
+        assert!(!pool.has_ripe_free_piece(BLOCK / 2 + ALIGN, ALIGN, ripe));
+        assert!(!pool.has_ripe_free_piece(0, ALIGN, ripe));
     }
 }

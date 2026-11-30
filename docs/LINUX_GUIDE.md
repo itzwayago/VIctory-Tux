@@ -1,6 +1,6 @@
-# Linux & GPU Tuning Guide (`v0.6.0`)
+# Linux & GPU Tuning Guide (`v0.7.0`)
 
-This guide documents all Linux-specific settings, driver workarounds, Proton/Wine setup steps, and 8 GB NVIDIA optimizations used in **VIctory-Tux `v0.6.0`** (synced onto **`VIctory-NVIDIA v2026.11.29.03`**).
+This guide documents all Linux-specific settings, driver workarounds, Proton/Wine setup steps, and 8 GB NVIDIA optimizations used in **VIctory-Tux `v0.7.0`** (synced onto **`VIctory-NVIDIA v2026.11.29.05`**).
 
 ---
 
@@ -46,20 +46,20 @@ export VKD3D_SWAPCHAIN_PRESENT_MODE="IMMEDIATE"
 
 ---
 
-## 4. 8 GB VRAM & Visual Quality Stack (`v0.6.0`)
+## 4. 8 GB VRAM, Dead-RT Bypass & Texture Admission (`v0.7.0`)
 
-`v0.6.0` adopts `apps/victory/src/play.rs::SETTINGS` from `VIctory-NVIDIA v2026.11.29.03` and layers proven 8 GB overrides:
+`v0.7.0` builds on `VIctory-NVIDIA v2026.11.29.05` (with 10 CPU/write-watch/copy speedup PRs and the `#3156` preload fix) and adds targeted 8 GB GPU and VRAM improvements:
 
-1. **Dynamic VRAM Budget (No Fixed `VICTORY_MEMORY_CARD_MB` Starvation):**
-   - Previous local tests that combined `VICTORY_MEMORY_CARD_MB=2048` + forced mip-retention overflowed 8 GB VRAM (`1,338` nulled slots, `952`-frame queue stalls, blurry low-res textures).
-   - `v0.6.0` removes fixed `VICTORY_MEMORY_CARD_MB` and enables upstream's dynamic memory stack: `VICTORY_ALLOCATOR_TRIM=1`, `VICTORY_BUDGET_PACK=1`, `VICTORY_SLOT_EVICT=1`, `VICTORY_SAMPLED_MARKS=1`, `VICTORY_SAMPLED_EVICT=0` (prevents foliage flicker), and `VICTORY_POOL_SMALL=0` (prevents tree flash; pass `--pool-small` to test enabling it).
-   - For `nvidia-8gb`, `linux/play.sh` caps card windows cleanly:
+1. **Dynamic VRAM Budget & Free-Piece Texture Admission:**
+   - Enables **`VICTORY_DUE_INDEX=1`** (`O(due)` bucketed queue indexing), **`VICTORY_FILL_TITLE=1`**, **`VICTORY_FILL_FREE_PIECES=1`** (`pool::fits_free()`), `VICTORY_ALLOCATOR_TRIM=1`, `VICTORY_BUDGET_PACK=1`, `VICTORY_SLOT_EVICT=1`, `VICTORY_SAMPLED_MARKS=1`, `VICTORY_SAMPLED_EVICT=0` (prevents foliage flicker; `--sampled-evict` opts in), and `VICTORY_POOL_SMALL=0` (`--pool-small` opts in).
+   - For `nvidia-8gb` (and `amd <= 9000 MiB`), `linux/play.sh` trims phantom buffer over-reserves and widens admission headroom cleanly:
      - `VICTORY_CARD_BUFFERS_MIN_KB=256` (small-BAR1 OOM fix vs Windows `64`)
-     - `VICTORY_CARD_BUFFERS_MB=1024`
-     - `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024`
+     - `VICTORY_CARD_BUFFERS_MB=800`
+     - `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768`
      - `VICTORY_WINDOW_KB=1024`, `VICTORY_WINDOW_TAILS=1`, `VICTORY_PLACED_ORDER=1`, `VICTORY_DYNAMIC_SLOTS=393216`
-     - `VICTORY_TEXTURE_ROOM_PERCENT=86` (`80` automatically when Frame Generation is active)
-2. **Translator, Sync & Anti-Artifact Stack:**
+     - `VICTORY_TEXTURE_ROOM_PERCENT=93` (`80` automatically when Frame Generation is active)
+2. **Dead Ray-Tracing GPU Bypass & Clean Sync Stack:**
+   - When `--rt` is off, `linux/play.sh` enables **`VICTORY_RT_SKIP_DEAD=1`** and **`VICTORY_RT_SKIP_GATHER_COPY=1`** (`--no-skip-rt-dead` restores them; `--skip-probes` optionally skips 3 indirect light-probe compute passes when `--lit` is active).
    - `VICTORY_SOFT_VIEWS=copies`, `VICTORY_WC_NO_BACK=1`, `VICTORY_WC_NO_BACK_MIN_KB=1024`, `VICTORY_TEXSPK_PASS_MS=8`, `VICTORY_PASSES_HOT=1`, `VICTORY_HELPER_PRIORITY=1`.
    - `VICTORY_AMBIENT=0.8`, `VICTORY_AMBIENT_AIR=1` (keeps `VICTORY_AMBIENT_SPECULAR` off by default to avoid green/purple reflection tint; toggle via `F1` -> `REFLECTION ESTIMATE`).
    - `VICTORY_BVH_MISS=1`, `VICTORY_NAN_SCRUB=1`, `VICTORY_EARLY_DEPTH=1`.

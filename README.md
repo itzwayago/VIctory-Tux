@@ -2,7 +2,7 @@
 
 # VIctory-Tux
 
-**Linux/Proton & `vkd3d-proton` Edition of VIctory — Synced with [VIctory-NVIDIA v2026.11.29.03](https://github.com/trustno1-coder/VIctory-NVIDIA) (`490+` PRs) + Linux 8 GB NVIDIA Optimization Stack**
+**Linux/Proton & `vkd3d-proton` Edition of VIctory — Synced with [VIctory-NVIDIA v2026.11.29.05](https://github.com/trustno1-coder/VIctory-NVIDIA) + Dead-RT GPU Bypass & 8 GB Texture Room Fix**
 
 [![CI](https://github.com/itzwayago/VIctory-Tux/actions/workflows/ci.yml/badge.svg)](https://github.com/itzwayago/VIctory-Tux/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/itzwayago/VIctory-Tux?include_prereleases&color=blue)](https://github.com/itzwayago/VIctory-Tux/releases)
@@ -19,18 +19,24 @@
 
 ---
 
-## Highlights in `v0.6.0`
+## Highlights in `v0.7.0`
 
-**VIctory-Tux `v0.6.0`** rebases cleanly onto **trustno1-coder/VIctory-NVIDIA `v2026.11.29.03`** (490+ merged pull requests from 170+ contributors) while keeping every verified Linux/Proton stability fix and 8 GB NVIDIA VRAM protection intact:
+**VIctory-Tux `v0.7.0`** syncs onto **trustno1-coder/VIctory-NVIDIA `v2026.11.29.05`** (keeping `crates/victory-shader/` unchanged for zero shader-cache invalidation) and resolves the two main bottlenecks profiled on 8 GB NVIDIA GPUs:
 
+- **Faster GPU & CPU Frame Pacing (`v2026.11.29.05` + Dead-RT Bypass):**
+  - Enables **`VICTORY_RT_SKIP_DEAD=1`** and **`VICTORY_RT_SKIP_GATHER_COPY=1`** when `--rt` is off, skipping unused RT skinning, hair BVH generation, BVH trace shaders, and `CS_Primary_GatherCopy` (`--no-skip-rt-dead` restores them; `--skip-probes` optionally skips 3 additional indirect light-probe passes).
+  - Pulls 10 upstream CPU/write-watch/copy speedup PRs plus **`VICTORY_DUE_INDEX=1`** and **`VICTORY_FILL_TITLE=1`**.
+- **8 GB Texture Sharpness (`pool::fits_free()` + Calibrated Admission Headroom):**
+  - Implements [`pool::fits_free()`](crates/victory-gpu/src/pool.rs) + **`VICTORY_FILL_FREE_PIECES=1`**, admitting textures into ripe free ranges of already-occupied blocks with zero extra VRAM cost.
+  - Tunes 8 GB card thresholds (`VICTORY_CARD_BUFFERS_MB=800`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768`, `VICTORY_TEXTURE_ROOM_PERCENT=93` non-FG / `80` FG) to prevent thousands of `no room` holds while hundreds of MiB sit unused inside blocks.
 - **In-Game UI (`F1` Menu & `F3` Live HUD):** Press **`F1`** in-game to open the live settings menu (persisted to `<runtime>/victory-settings.txt`), and **`F3`** to toggle the real-time telemetry HUD.
 - **Native Mouse & Keyboard (`--mnk`):** Full mouse & keyboard input via `bindings.ini` (synced to `<runtime>/bindings.ini` and editable in the `F1` menu).
 - **AMD FSR 3 Frame Generation 2× (`framegen` / `--fg`) & NVIDIA DLSS:**
   - **RTX 20 / 30 & AMD:** Uses **NVIDIA DLSS Super Resolution** (`quality` = `1280x720 -> 1920x1080`) paired with **AMD FidelityFX FSR 3.1.6 Frame Generation 2×** (`VICTORY_FSR_FRAMEGEN=1`, `VICTORY_FRAMEGEN_X=2`).
   - **RTX 40 / 50:** Automatically selects **DLSS Super Resolution + DLSS Frame Generation** (`VICTORY_FRAMEGEN=1`) when `sl.dlss_g.dll` is present, with FSR 3 fallback.
 - **Hybrid Wave64/Wave32 Translator & Clean Geometry:** Translates with upstream's hybrid `VICTORY_WAVE_FOLDED` selector (~1/3 targeted folding without flooding 8 GB GPUs), `VICTORY_SOFT_VIEWS=copies`, `VICTORY_BVH_MISS=1`, `VICTORY_NAN_SCRUB=1`, `VICTORY_EARLY_DEPTH=1`, `VICTORY_ALLOCATOR_TRIM=1`, and `VICTORY_BUDGET_PACK=1`.
-- **8 GB NVIDIA & Linux Small-BAR1 OOM Protection:** Disables `VK_NV_raw_access_chains` and `VK_EXT_descriptor_heap`, sets `no_descriptor_heap`, gates `no_upload_hvv` on ReBAR (`BAR1 > 512 MiB`), caps buffer windows (`VICTORY_CARD_BUFFERS_MIN_KB=256`, `VICTORY_CARD_BUFFERS_MB=1024`, `VICTORY_WINDOW_KB=1024`, `VICTORY_DYNAMIC_SLOTS=393216`), and lets dynamic budget packing allocate full-res mipmaps without memory-card starvation.
-- **One-Command SDK Fetcher (`linux/fetch-upscalers.sh`) & Shader Preloader (`--preload`):** Downloads verified AMD FidelityFX v2.4.0 signed DLLs and NVIDIA Streamline v2.14.16 DLLs locally into `<runtime>/bin/`.
+- **8 GB NVIDIA & Linux Small-BAR1 OOM Protection:** Disables `VK_NV_raw_access_chains` and `VK_EXT_descriptor_heap`, sets `no_descriptor_heap`, gates `no_upload_hvv` on ReBAR (`BAR1 > 512 MiB`), caps buffer windows (`VICTORY_CARD_BUFFERS_MIN_KB=256`, `VICTORY_WINDOW_KB=1024`, `VICTORY_DYNAMIC_SLOTS=393216`), and preloads caches cleanly via `--preload`.
+- **One-Command SDK Fetcher (`linux/fetch-upscalers.sh`):** Downloads verified AMD FidelityFX v2.4.0 signed DLLs and NVIDIA Streamline v2.14.16 DLLs locally into `<runtime>/bin/`.
 
 ---
 
@@ -128,7 +134,9 @@ Because `v0.6.0` updates the DXIL translator (`VIctory-NVIDIA v2026.11.29.03`), 
 | `--fg` / `--no-fg` | Explicitly enable or disable 2× Frame Generation |
 | `--fg-type=auto\|fsr\|dlss` | Force FSR 3 Frame Generation or DLSS Frame Generation |
 | `--face-fix` | Re-enable compute pass `02384a60fda6f2d0` for cleaner decals/faces at extra GPU cost |
-| `--pool-small` | Opt in to `VICTORY_POOL_SMALL=1` (left `0` by default to prevent foliage flicker) |
+| `--pool-small` / `--sampled-evict` | Opt in to `VICTORY_POOL_SMALL=1` or `VICTORY_SAMPLED_EVICT=1` (both off by default against foliage flicker) |
+| `--no-skip-rt-dead` / `--skip-probes` | Keep dead RT passes running, or skip 3 extra indirect light-probe shaders with `--lit` |
+| `--sharp-1440p` | Run inside `gamescope -F fsr --sharpness 3` for crisp `1080p -> 1440p` output |
 | `--mnk` | Enable Mouse & Keyboard (`VICTORY_MNK=1`, manages `<runtime>/bindings.ini`) |
 | `--preload` / `--clear-shaders` | Pre-translate caches or reset translated shader/pipeline cache cleanly |
 | `--lit` / `--no-lit` | Toggle ambient lighting fill (`VICTORY_AMBIENT=0.8`, `VICTORY_AMBIENT_AIR=1`) |
@@ -148,7 +156,7 @@ Running translated DX12 workloads on Linux with 8 GB Turing/Ampere GPUs requires
 
 1. **Vulkan Extensions (`vkd3d-proton` on NVIDIA `620.x`):** `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains,VK_EXT_descriptor_heap` and `VKD3D_CONFIG=...,no_descriptor_heap` prevent shader warp hangs (`Xid 109`), descriptor-heap stalls, and early MMU faults (`Xid 13`).
 2. **BAR1-Aware Upload Allocation:** `no_upload_hvv` is enabled automatically only when PCIe `BAR1 > 512 MiB` (Resizable BAR), protecting 256 MiB small-BAR1 GPUs (e.g. RTX 2060 SUPER) from pinned kernel memory exhaustion.
-3. **8 GB Card & Copy Windows:** Sets `VICTORY_CARD_BUFFERS_MIN_KB=256`, `VICTORY_CARD_BUFFERS_MB=1024`, `VICTORY_WINDOW_KB=1024`, `VICTORY_WINDOW_TAILS=1`, `VICTORY_PLACED_ORDER=1`, `VICTORY_DYNAMIC_SLOTS=393216`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024`, and delegates total pool balance to upstream `VICTORY_BUDGET_PACK=1` + `VICTORY_SLOT_EVICT=1` + `VICTORY_ALLOCATOR_TRIM=1` so full-resolution textures promote cleanly without `no room` stalls.
+3. **8 GB Card & Copy Windows:** Sets `VICTORY_CARD_BUFFERS_MIN_KB=256`, `VICTORY_CARD_BUFFERS_MB=800`, `VICTORY_WINDOW_KB=1024`, `VICTORY_WINDOW_TAILS=1`, `VICTORY_PLACED_ORDER=1`, `VICTORY_DYNAMIC_SLOTS=393216`, `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768`, `VICTORY_TEXTURE_ROOM_PERCENT=93` (`80` with FG), and enables `VICTORY_FILL_FREE_PIECES=1` (`pool::fits_free()`) + `VICTORY_BUDGET_PACK=1` + `VICTORY_SLOT_EVICT=1` + `VICTORY_ALLOCATOR_TRIM=1` so textures promote cleanly without `no room` stalls.
 4. **SMT Topology & Kernel Sync:** Automatically builds `WINE_CPU_TOPOLOGY` in physical-sibling pairs, enables `PROTON_USE_NTSYNC=1`, and scales `VICTORY_PIPELINE_WORKERS` / `VICTORY_LAND_THREADS` by physical cores.
 5. **Visual Cleanliness & Upscaler Sync:** Uses upstream `VICTORY_SOFT_VIEWS=copies`, `VICTORY_WC_NO_BACK=1`, `VICTORY_BVH_MISS=1`, `VICTORY_NAN_SCRUB=1`, `VICTORY_EARLY_DEPTH=1`, and `VICTORY_STREAMLINE_PRESENT=1` (when DLSS SR runs without Frame Gen) to avoid dark scenes, black/rainbow blobs, foliage flicker, and swapchain warnings.
 

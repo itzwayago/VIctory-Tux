@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Unified Linux launcher for VIctory-Tux (Proton/Wine + vkd3d-proton + gamemode + optional gamescope).
-# Synced with VIctory-NVIDIA v2026.11.29.03 settings + Linux/Proton 8 GB NVIDIA OOM protections.
+# Synced with VIctory-NVIDIA v2026.11.29.05 settings + Linux/Proton 8 GB NVIDIA OOM protections.
 # Supports automatic GPU/VRAM/BAR1 detection, NVIDIA DLSS SR/FG, AMD FSR 3 Frame Generation 2x,
 # F1 in-game settings menu & F3 stats HUD integration, Mouse & Keyboard (bindings.ini), and shader preload.
 #
@@ -25,6 +25,10 @@
 #   --fg-x=N                Frame generation multiplier: 2 (default), 3, 4
 #   --face-fix              Keep compute 02384a60fda6f2d0 enabled (only leave out 731a39171b568298)
 #   --pool-small            Opt in to VICTORY_POOL_SMALL=1 (off by default to avoid tree flicker)
+#   --sampled-evict         Opt in to VICTORY_SAMPLED_EVICT=1 (off by default to avoid foliage flicker)
+#   --no-skip-rt-dead       Keep dead RT skinning/hair/BVH-trace/GatherCopy passes enabled when RT is off
+#   --skip-probes           Also skip 3 indirect light-probe shaders when --lit is active and --rt is off
+#   --sharp-1440p           Enable gamescope FSR scaling (-F fsr --sharpness 3) for 1440p displays
 #   --mnk                   Enable Mouse & Keyboard (VICTORY_MNK=1 + <runtime>/bindings.ini)
 #   --preload               Pre-translate shaders & warm pipeline cache for the title directory, then exit
 #   --clear-shaders         Clear translated shader/pipeline cache via victory.exe clear-shaders, then exit
@@ -103,6 +107,9 @@ CLI_FG_X_SET=0
 
 FACE_FIX=0
 POOL_SMALL=0
+SAMPLED_EVICT_OPT=0
+SKIP_RT_DEAD=1
+SKIP_PROBES=0
 MNK_ENABLE=0
 LIT=1
 CLI_LIT_SET=0
@@ -164,6 +171,10 @@ for arg in "$@"; do
       ;;
     --face-fix) FACE_FIX=1 ;;
     --pool-small) POOL_SMALL=1 ;;
+    --sampled-evict) SAMPLED_EVICT_OPT=1 ;;
+    --no-skip-rt-dead) SKIP_RT_DEAD=0 ;;
+    --skip-probes) SKIP_PROBES=1 ;;
+    --sharp-1440p) USE_GAMESCOPE=1; GS_FILTER="fsr"; GS_SHARPNESS="3" ;;
     --mnk) MNK_ENABLE=1 ;;
     --preload) ACTION="preload" ;;
     --clear-shaders) ACTION="clear-shaders" ;;
@@ -190,7 +201,7 @@ for arg in "$@"; do
     --fps60) FPS60=1 ;;
     --dry-run) DRY_RUN=1 ;;
     -h|--help)
-      sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) EXTRA_ARGS+=("$arg") ;;
@@ -639,7 +650,7 @@ else
   unset VICTORY_FSR_FRAMEGEN VICTORY_FRAMEGEN VICTORY_FRAMEGEN_X VICTORY_FRAMEGEN_ROOM_RESERVE
 fi
 
-# Authoritative VIctory-NVIDIA v2026.11.29.03 settings (apps/victory/src/play.rs::SETTINGS)
+# Authoritative VIctory-NVIDIA v2026.11.29.05 settings + Linux 8 GB fixes
 if [ "$PRESET" = "safe" ]; then
   d VICTORY_THIN 0
   d VICTORY_RELAY 1
@@ -651,6 +662,8 @@ if [ "$PRESET" = "safe" ]; then
   d VICTORY_SHOW_AFTER 1
   d VICTORY_PIPELINE_BOOK 1
   d VICTORY_TEARING 1
+  export VICTORY_RT_SKIP_DEAD=0
+  export VICTORY_RT_SKIP_GATHER_COPY=0
   d VICTORY_D3D12_DRED faults
 else
   # Submission and copy machinery
@@ -690,6 +703,9 @@ else
   fi
   d VICTORY_TABLED_REREAD 1
   d VICTORY_QUEUE_HOST_TEXTURES 0
+  d VICTORY_DUE_INDEX 1
+  d VICTORY_FILL_TITLE 1
+  d VICTORY_FILL_FREE_PIECES 1
 
   # Descriptor heaps & sync
   d VICTORY_HEAP_SYNC_FIRST 1
@@ -713,17 +729,33 @@ else
 
   if [ "$RT_ON" = 1 ]; then
     export VICTORY_BVH_MISS=0
+    export VICTORY_RT_SKIP_DEAD=0
+    export VICTORY_RT_SKIP_GATHER_COPY=0
   else
     d VICTORY_BVH_MISS 1
+    if [ "$SKIP_RT_DEAD" = 1 ]; then
+      d VICTORY_RT_SKIP_DEAD 1
+      d VICTORY_RT_SKIP_GATHER_COPY 1
+    else
+      export VICTORY_RT_SKIP_DEAD=0
+      export VICTORY_RT_SKIP_GATHER_COPY=0
+    fi
   fi
 
   d VICTORY_NAN_SCRUB 1
   d VICTORY_EARLY_DEPTH 1
 
   if [ "$FACE_FIX" = 1 ]; then
-    export VICTORY_LEAVE_OUT="731a39171b568298"
+    BASE_LEAVE_OUT="731a39171b568298"
   else
-    d VICTORY_LEAVE_OUT "02384a60fda6f2d0,731a39171b568298"
+    BASE_LEAVE_OUT="02384a60fda6f2d0,731a39171b568298"
+  fi
+  if [ "$SKIP_PROBES" = 1 ] && [ "$RT_ON" = 0 ] && [ -n "${VICTORY_AMBIENT:-}" ]; then
+    export VICTORY_LEAVE_OUT="$BASE_LEAVE_OUT,3592426e3e9142d8,4a1a6cda9de2974b,14264103296aa43a"
+  elif [ "$FACE_FIX" = 1 ]; then
+    export VICTORY_LEAVE_OUT="$BASE_LEAVE_OUT"
+  else
+    d VICTORY_LEAVE_OUT "$BASE_LEAVE_OUT"
   fi
 
   # Pipeline & skornuta memory/eviction stack
@@ -732,7 +764,11 @@ else
   d VICTORY_PIPELINE_SLOW 0
   d VICTORY_SLOT_EVICT 1
   d VICTORY_SAMPLED_MARKS 1
-  d VICTORY_SAMPLED_EVICT 0
+  if [ "$SAMPLED_EVICT_OPT" = 1 ]; then
+    export VICTORY_SAMPLED_EVICT=1
+  else
+    d VICTORY_SAMPLED_EVICT 0
+  fi
   d VICTORY_ALLOCATOR_TRIM 1
   d VICTORY_BUDGET_PACK 1
 
@@ -750,13 +786,13 @@ fi
 case "$GPU_PROFILE" in
   nvidia-8gb)
     d VICTORY_CARD_BUFFERS_MIN_KB 256
-    d VICTORY_CARD_BUFFERS_MB 1024
-    d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1024
+    d VICTORY_CARD_BUFFERS_MB 800
+    d VICTORY_CARD_ROOM_FOR_TARGETS_MB 768
     d VICTORY_WINDOW_KB 1024
     d VICTORY_WINDOW_TAILS 1
     d VICTORY_PLACED_ORDER 1
     d VICTORY_DYNAMIC_SLOTS 393216
-    d VICTORY_TEXTURE_ROOM_PERCENT 86
+    d VICTORY_TEXTURE_ROOM_PERCENT 93
     ;;
   nvidia-12gb|nvidia-16gb)
     if [ "${DETECTED_BAR1_MB:-0}" -le 512 ]; then
@@ -774,14 +810,15 @@ case "$GPU_PROFILE" in
     d VICTORY_PLACED_ORDER 1
     d VICTORY_DYNAMIC_SLOTS 393216
     if [ "$DETECTED_VRAM_MB" -le 9000 ]; then
-      d VICTORY_CARD_BUFFERS_MB 1024
-      d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1024
+      d VICTORY_CARD_BUFFERS_MB 800
+      d VICTORY_CARD_ROOM_FOR_TARGETS_MB 768
       d VICTORY_WINDOW_KB 1024
       d VICTORY_WINDOW_TAILS 1
+      d VICTORY_TEXTURE_ROOM_PERCENT 93
     else
       d VICTORY_CARD_ROOM_FOR_TARGETS_MB 1536
+      d VICTORY_TEXTURE_ROOM_PERCENT 86
     fi
-    d VICTORY_TEXTURE_ROOM_PERCENT 86
     ;;
 esac
 
@@ -1016,6 +1053,7 @@ if [ "$DRY_RUN" = 1 ]; then
   echo "VKD3D / DXVK:      DISABLE=${VKD3D_DISABLE_EXTENSIONS:-<none>} | VKD3D_CONFIG=${VKD3D_CONFIG:-<default>} | PRESENT=${VKD3D_SWAPCHAIN_PRESENT_MODE:-<default>}"
   echo "Memory / Card:     MIN_KB=${VICTORY_CARD_BUFFERS_MIN_KB:-unset} | MAX_MB=${VICTORY_CARD_BUFFERS_MB:-auto} | TARGETS_ROOM=${VICTORY_CARD_ROOM_FOR_TARGETS_MB:-auto} | WINDOW_KB=${VICTORY_WINDOW_KB:-auto} | TAILS=${VICTORY_WINDOW_TAILS:-0} | PLACED_ORDER=${VICTORY_PLACED_ORDER:-0} | DYN_SLOTS=${VICTORY_DYNAMIC_SLOTS:-auto} | POOL_SMALL=${VICTORY_POOL_SMALL:-0}"
   echo "Core Engine:       THIN=${VICTORY_THIN:-0} | RELAY=${VICTORY_RELAY:-1} | CARD_STEPS=${VICTORY_CARD_STEPS:-0} | WC_NO_BACK=${VICTORY_WC_NO_BACK:-0} | SOFT_VIEWS=${VICTORY_SOFT_VIEWS:-unset} | BVH_MISS=${VICTORY_BVH_MISS:-0} | NAN_SCRUB=${VICTORY_NAN_SCRUB:-0} | EARLY_DEPTH=${VICTORY_EARLY_DEPTH:-0} | LEAVE_OUT=${VICTORY_LEAVE_OUT:-none}"
+  echo "Perf / Room Opts:  RT_SKIP_DEAD=${VICTORY_RT_SKIP_DEAD:-0} | RT_SKIP_GC=${VICTORY_RT_SKIP_GATHER_COPY:-0} | DUE_INDEX=${VICTORY_DUE_INDEX:-0} | FILL_TITLE=${VICTORY_FILL_TITLE:-0} | FREE_PIECES=${VICTORY_FILL_FREE_PIECES:-0} | SAMPLED_EVICT=${VICTORY_SAMPLED_EVICT:-0}"
   echo "Caches / Data:     cache=$VICTORY_CACHE_DIR | data=$VICTORY_DATA_DIR"
   echo "Command:           ${FINAL_CMD[*]}"
   exit 0
