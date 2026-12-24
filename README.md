@@ -2,11 +2,19 @@
 
 **Xbox Series compatibility runtime for Linux through Wine / Proton and vkd3d-proton.**
 
-[Download the nightly](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.9.0-nightly.20261225) · [Stable 0.8.0](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.8.0) · [Report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) · [0.8.0 guide in Russian](README.ru.md)
+[Download the nightly](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.9.0-nightly.20261225.2) · [Stable 0.8.0](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.8.0) · [Report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) · [0.8.0 guide in Russian](README.ru.md)
 
-> **December 25 · 0.9.0 nightly**
+> **December 25 · 0.9.0 nightly 02**
 >
 > I no longer have the RTX 2060 SUPER and Fedora setup I used for the November builds. I can build this version and check the components, but I haven't run a game on Linux with it. If you have a Radeon or GeForce card, please try a short run. Reports of black screens or failed launches are just as useful as FPS numbers.
+
+![VIctory-Tux launch profiles and quick settings](https://github.com/itzwayago/VIctory-Tux/releases/download/v0.9.0-nightly.20261225.2/VIctory-Tux-Play.png)
+
+### New in Nightly 02
+
+This update changes the Linux launcher only. The runtime binary is identical to the first December 25 nightly. Use the full archive or the tagged source tree to update the UI. Replacing the EXE alone leaves the old launcher in place.
+
+Choose a profile in **Play**, adjust rendering in **Graphics** and set up Gamescope, MangoHud or bindings in **Controls**. **System** checks your folders and lets you select a custom Proton installation. Open **Benchmarks** for frame captures and **Console** for the exact command and live output. Use Ctrl+1 through Ctrl+6 to switch pages. The new interface requires PySide6 or PyQt6 with QtSvg. Tk remains a basic fallback.
 
 ## What to try
 
@@ -25,7 +33,7 @@ This build keeps the VIctory-NVIDIA base and backports selected fixes from Darne
 You'll need an x86-64-v3 CPU, Linux, Bash, Python 3.10+, Git, curl, a Vulkan driver, Proton with vkd3d-proton and your own supported game files. The GUI uses PySide6 or PyQt6, with a basic Tk fallback. The installer checks for `d3dcompiler_47.dll` and can use winetricks if installed.
 
 ```bash
-git clone --depth 1 --branch v0.9.0-nightly.20261225 https://github.com/itzwayago/VIctory-Tux.git tux-nightly
+git clone --depth 1 --branch v0.9.0-nightly.20261225.2 https://github.com/itzwayago/VIctory-Tux.git tux-nightly
 cd tux-nightly
 export VICTORY_RUNTIME_DIR="$PWD/runtime"
 bash linux/install.sh --no-desktop

@@ -52,6 +52,24 @@ jobs:
           python3 -m py_compile tools/bench_parse.py tools/test_helper.py linux/*.py tools/report.py
           python3 -B tests/linux/test_nightly.py
 
+  launcher:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Qt for the headless launcher tests
+        run: python -m pip install PySide6-Essentials==6.12.1
+      - name: Test navigation, settings, process handling and CSV reports
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -B tests/linux/test_launcher_qt.py
+          python -B linux/victory-launcher.py --screenshot-out "$RUNNER_TEMP/launcher.png"
+          test -s "$RUNNER_TEMP/launcher.png"
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 45

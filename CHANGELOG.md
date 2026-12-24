@@ -2,6 +2,16 @@
 
 All notable changes to **VIctory-Tux** are documented in this file.
 
+## [v0.9.0-nightly.20261225.2] - 2026-12-25
+
+Launcher only. The runtime and performance settings in play.sh are unchanged.
+
+- Replaced the single settings window with six keyboard-accessible pages and a compact sidebar.
+- Added a hand-drawn vector coastline, profile cards and synchronized quick settings.
+- Exposed Proton selection, GPU memory profiles, scaling quality, GameMode and the 60 FPS target.
+- Added local frame report summaries, copyable JSON, live command output and setup checks.
+- Added offscreen Qt integration tests for Linux CI.
+
 ## [v0.9.0-nightly.20261225] - 2026-12-25
 
 Linux gameplay is unverified. Please [report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) with hardware, driver, settings and a repeatable scene.
