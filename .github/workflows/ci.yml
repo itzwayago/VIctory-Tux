@@ -60,7 +60,8 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Память, планировщик, текстуры и время кадра
-        run: cargo test --locked -p victory-gpu --lib -- gpudetile:: upload:: cores:: memguard:: residency:: host::frame_log:: streamline::fsr:: pool::tests:: catchup staging_budget
+        run: |
+          cargo test --locked -p victory-gpu --lib -- gpudetile:: upload:: cores:: memguard:: residency:: host::frame_log:: streamline::fsr:: pool::tests:: catchup staging_budget
       - name: Проверка сборки под Proton
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3
