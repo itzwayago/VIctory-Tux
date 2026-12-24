@@ -38,7 +38,7 @@ pub(crate) struct Figures {
     pub(crate) physical: u64,
     /// Physical memory available now.
     pub(crate) free_physical: u64,
-    /// Commit that can still be promised (the commit limit less the commit).
+    /// Свободный лимит выделения памяти с тем же запасом, что и у менеджера резидентности.
     pub(crate) free_commit: u64,
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
 /// The system's figures now (`crate::residency`'s own query).
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
-    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
+    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: crate::residency::available_commit(&m) })
 }
 
 /// The floors of this run.

@@ -3958,7 +3958,7 @@ impl State {
             std::env::var("VICTORY_TEXTURE_STAGE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
         });
         let per_frame = match asked {
-            Some(mb) => mb << 20,
+            Some(mb) => mb.saturating_mul(1 << 20),
             None => {
                 let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
                 if crate::residency::limited_host_ram() {
@@ -3997,7 +3997,11 @@ impl State {
         let frame_pass = !required && !baking && sync.is_none();
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
+        // Предзагрузка и обязательные загрузки перед отрисовкой сохраняют свои бюджеты.
+        // В обычном кадре не даём очереди утроить расходы сразу после нехватки VRAM.
+        let guard = frame_pass && catchup && asked.is_none() && staging_guard(frame, memory, per_frame);
         let pressured = crate::residency::pressured();
+        let catchup = catchup && !guard;
         let vram_budget = memory.map(|[budget, ..]| budget);
         // With `VICTORY_DUE_INDEX=1` and `VICTORY_TEXSPK_PASS_MS` set, skip the
         // queue prep and due snapshot when this frame's pass time ceiling is
@@ -4104,7 +4108,7 @@ impl State {
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         let catchup_active = catchup && on_time >= 1024 && room && !pressured;
-        let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (per_frame, span) = if catchup_active { (per_frame.saturating_mul(3), span.saturating_mul(3)) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -7892,6 +7896,26 @@ fn direct_mesh_grid(groups: [u32; 3]) -> Option<([u32; 3], u32)> {
     (total <= D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_PER_GRID).then_some((dims, total as u32))
 }
 
+/// Гасим всплески фоновой загрузки на границе бюджета. Считаем кадры,
+/// а не вызовы прохода. Опоздавшие потоки не могут сократить паузу.
+fn hold_catchup(until: &AtomicU64, frame: u64, memory: Option<[u64; 4]>, normal: u64) -> bool {
+    if let Some([budget, used, ..]) = memory
+        && budget > 0
+        && budget.saturating_sub(used) < normal.saturating_mul(3)
+    {
+        until.fetch_max(frame.saturating_add(30), Ordering::Relaxed);
+        return true;
+    }
+    frame < until.load(Ordering::Relaxed)
+}
+
+fn staging_guard(frame: u64, memory: Option<[u64; 4]>, normal: u64) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_STAGING_GUARD").is_some_and(|s| s == "1"))
+        && hold_catchup(&UNTIL, frame, memory, normal)
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -8057,6 +8081,22 @@ mod tests {
         assert_eq!(texspk_cap_ms(8, Some(16 * GIB), true, true, true), 8);
         // Clamped at 1000 ms.
         assert_eq!(texspk_cap_ms(600, Some(16 * GIB), true, false, true), 1000);
+    }
+
+    #[test]
+    fn catchup_recovers_by_frame_after_budget_pressure() {
+        let until = std::sync::atomic::AtomicU64::new(0);
+        let run = |frame, sample| super::hold_catchup(&until, frame, sample, 100);
+        assert!(!run(0, None));
+        assert!(!run(1, Some([0; 4])));
+        assert!(!run(2, Some([1000, 700, 0, 0])));
+        assert!(run(3, Some([1000, 701, 0, 0])));
+        assert!(run(3, None));
+        assert!(run(32, Some([1000, 400, 0, 0])));
+        assert!(run(32, Some([900, 1100, 0, 0])));
+        assert!(run(18, Some([1000, 710, 0, 0])));
+        assert!(run(61, None));
+        assert!(!run(62, None));
     }
 
     #[test]

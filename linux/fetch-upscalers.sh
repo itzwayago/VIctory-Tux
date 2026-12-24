@@ -94,7 +94,7 @@ fetch_fsr() {
   done
 }
 
-fetch_dlss() {
+fetch_dlss() (
   local dlss_dir="$DEST_BIN/dlss"
   [[ "$STREAMLINE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
     echo "Error: invalid Streamline tag '$STREAMLINE_TAG' (expected vX.Y.Z)." >&2
@@ -102,6 +102,14 @@ fetch_dlss() {
   }
   mkdir -p "$dlss_dir"
 
+  local digest="${STREAMLINE_SHA256:-}"
+  if [[ "$STREAMLINE_TAG" == v2.14.16 ]]; then
+    digest=32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b
+  fi
+  if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Для другой версии Streamline укажите STREAMLINE_SHA256 из релиза NVIDIA." >&2
+    return 2
+  fi
   local want_dlls=(
     sl.interposer.dll
     sl.common.dll
@@ -126,13 +134,18 @@ fetch_dlss() {
   local url="https://github.com/NVIDIA-RTX/Streamline/releases/download/$STREAMLINE_TAG/streamline-sdk-$STREAMLINE_TAG.zip"
   local work
   work="$(mktemp -d)"
-  trap 'rm -rf "$work"' RETURN
+  trap 'rm -r -- "$work"' EXIT
 
   echo "Fetching NVIDIA Streamline SDK $STREAMLINE_TAG -> $dlss_dir"
   if ! curl --fail --location --proto '=https' --tlsv1.2 --progress-bar "$url" -o "$work/streamline.zip"; then
     echo "Error: failed to download $url." >&2
     echo "Manual fallback: download streamline-sdk-$STREAMLINE_TAG.zip from github.com/NVIDIA-RTX/Streamline/releases" >&2
     echo "and extract bin/x64/{${want_dlls[*]}} into $dlss_dir" >&2
+    return 1
+  fi
+
+  if [[ "$(sha256sum < "$work/streamline.zip" | cut -d' ' -f1)" != "$digest" ]]; then
+    echo "Архив Streamline не прошёл проверку SHA-256. Установка отменена." >&2
     return 1
   fi
 
@@ -173,7 +186,7 @@ PY
 
   printf '%s\n' "$STREAMLINE_TAG" > "$stamp"
   echo "  ok NVIDIA Streamline $STREAMLINE_TAG installed in $dlss_dir"
-}
+)
 
 case "$MODE" in
   fsr) fetch_fsr ;;

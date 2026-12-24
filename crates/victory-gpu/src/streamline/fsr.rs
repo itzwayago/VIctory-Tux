@@ -532,15 +532,17 @@ pub(crate) fn swap_chain(
                 swap_chain: provider(query, device, CREATE_SWAPCHAIN_FOR_HWND_DX12, b"4.0.0")?,
             })
         });
-        let Some(selected) = selected else {
-            tracing::warn!("FSR 4 frame generation: the adapter does not expose both the 4.0.2 generator and 4.0.0 swap chain; using ordinary presents");
-            return None;
-        };
-        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
-            tracing::warn!(format = desc.Format.0, "FSR 4 frame generation: only the donor's SDR swap-chain format is supported; using ordinary presents");
-            return None;
+        match selected {
+            None => {
+                tracing::warn!("Провайдеры FSR 4 недоступны. Пробуем стандартную генерацию кадров FidelityFX.");
+                None
+            }
+            Some(_) if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM => {
+                tracing::warn!(format = desc.Format.0, "Режим FSR 4 не поддерживает этот формат вывода. Генерация кадров отключена.");
+                return None;
+            }
+            selected => selected,
         }
-        Some(selected)
     } else {
         None
     };

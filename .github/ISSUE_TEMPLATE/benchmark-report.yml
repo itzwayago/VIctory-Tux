@@ -10,6 +10,21 @@ body:
         Never attach game files, asset dumps, or screenshots (see `docs/asset-policy.md`).
 
   - type: input
+    id: build
+    attributes:
+      label: VIctory-Tux version or commit
+      placeholder: v0.9.0-nightly.20261225
+    validations:
+      required: true
+  - type: textarea
+    id: scene
+    attributes:
+      label: Scene and test conditions
+      description: Describe the route, resolution, upscaling, frame cap, frame generation, cache state and any visual issues.
+    validations:
+      required: true
+
+  - type: input
     id: gpu
     attributes:
       label: GPU & VRAM
@@ -54,8 +69,8 @@ body:
   - type: textarea
     id: bench_output
     attributes:
-      label: "`tools/bench_parse.py` Summary Output"
-      description: Paste text summary from `./tools/bench_parse.py <logfile>`
+      label: Frame report (JSON) or performance summary
+      description: Run with --bench and paste the output from View frame report. Please remove any personal information.
       render: text
     validations:
       required: true

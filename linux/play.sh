@@ -32,7 +32,9 @@
 #   --mnk                   Enable Mouse & Keyboard (VICTORY_MNK=1 + <runtime>/bindings.ini)
 #   --preload               Pre-translate shaders & warm pipeline cache for the title directory, then exit
 #   --clear-shaders         Clear translated shader/pipeline cache via victory.exe clear-shaders, then exit
-#   --gpu=MODE              auto (default), nvidia-8gb, nvidia-12gb, nvidia-16gb, amd
+#   --gpu=MODE              auto, nvidia-8gb, nvidia-12gb, nvidia-16gb, amd, generic
+#   --gpu-detile            Раскладка текстур на GPU (эксперимент)
+#   --bench                 Записать время исходных кадров в runtime/logs
 #   --game-dir=PATH         Path to directory containing game_scarlett_master.exe
 #   --runtime=PATH          Runtime directory for pfx/cache/data/logs (default: ./runtime or $VICTORY_RUNTIME_DIR)
 #   --proton=PATH           Proton/Wine directory (must contain files/bin/wine or bin/wine)
@@ -116,6 +118,7 @@ CLI_LIT_SET=0
 RT_ON=0
 FPS60=0
 DRY_RUN=0
+BENCH=0
 
 USE_GAMESCOPE=""
 GS_FILTER="${VICTORY_GS_FILTER:-linear}"
@@ -200,8 +203,11 @@ for arg in "$@"; do
     --rt) RT_ON=1 ;;
     --fps60) FPS60=1 ;;
     --dry-run) DRY_RUN=1 ;;
+    --bench) BENCH=1 ;;
+    --gpu-detile) export VICTORY_GPU_DETILE=1 ;;
+    --no-gpu-detile) export VICTORY_GPU_DETILE=0 ;;
     -h|--help)
-      sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) EXTRA_ARGS+=("$arg") ;;
@@ -243,6 +249,14 @@ if [ "$CLI_FG_SET" = 0 ] && [ "$PRESET" = "framegen" ]; then
   FG_MODE="on"
 fi
 
+# Переход в каталог EXE не должен менять значение относительных путей.
+RT="$(realpath -m -- "$RT")"
+if [[ -n "$GAME_DIR" ]]; then GAME_DIR="$(realpath -m -- "$GAME_DIR")"; fi
+if [[ "$BENCH" == 1 && "$ACTION" != run ]]; then
+  echo "Запись кадров доступна только при запуске игры." >&2
+  exit 2
+fi
+
 # Resolve victory.exe
 EXE="${VICTORY_EXE:-}"
 if [ -z "$EXE" ]; then
@@ -259,6 +273,7 @@ if [ -z "$EXE" ]; then
   done
 fi
 [ -n "$EXE" ] || EXE="$RT/bin/victory.exe"
+EXE="$(realpath -m -- "$EXE")"
 
 # Resolve game directory containing game_scarlett_master.exe
 if [ -z "$GAME_DIR" ]; then
@@ -312,6 +327,7 @@ resolve_proton_root() {
 }
 
 PROTON_ROOT="$(resolve_proton_root "$PROTON_INPUT" || true)"
+if [[ -n "$PROTON_ROOT" ]]; then PROTON_ROOT="$(realpath -m -- "$PROTON_ROOT")"; fi
 if [ -n "$PROTON_ROOT" ] && [ -x "$PROTON_ROOT/files/bin/wine" ]; then
   PROTON="$PROTON_ROOT/files"
 else
@@ -361,42 +377,14 @@ if [ "$USE_MANGOHUD" = 1 ] && ! command -v mangohud >/dev/null 2>&1; then
   USE_MANGOHUD=0
 fi
 
-# Detect GPU vendor, architecture family, VRAM & NVIDIA BAR1 automatically
-GPU_DESC="unknown"
-DETECTED_VRAM_MB=8192
-DETECTED_BAR1_MB=0
-if command -v nvidia-smi >/dev/null 2>&1; then
-  DETECTED_BAR1_MB="$(timeout 3 nvidia-smi -q -d MEMORY 2>/dev/null | awk '/BAR1 Memory Usage/{f=1} f && /Total/{print $3; exit}' || true)"
-  DETECTED_BAR1_MB="$(printf '%s' "${DETECTED_BAR1_MB:-0}" | tr -dc '0-9')"
-  [ -n "$DETECTED_BAR1_MB" ] || DETECTED_BAR1_MB=0
+source "$SCRIPT_DIR/hardware.sh"
+detect_victory_gpu /sys/class/drm
+if [[ "$GPU_PROFILE" == generic ]]; then
+  echo "Применён общий профиль GPU без настроек драйвера NVIDIA или AMD." >&2
 fi
-if command -v nvidia-smi >/dev/null 2>&1 && nv_info="$(timeout 3 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1)" && [ -n "$nv_info" ]; then
-  GPU_DESC="${nv_info%%,*}"
-  DETECTED_VRAM_MB="$(printf '%s' "${nv_info##*,}" | tr -dc '0-9')"
-  [ -n "$DETECTED_VRAM_MB" ] || DETECTED_VRAM_MB=8192
-  if [ "$GPU_PROFILE" = "auto" ]; then
-    if [ "$DETECTED_VRAM_MB" -le 9000 ]; then
-      GPU_PROFILE="nvidia-8gb"
-    elif [ "$DETECTED_VRAM_MB" -le 13000 ]; then
-      GPU_PROFILE="nvidia-12gb"
-    else
-      GPU_PROFILE="nvidia-16gb"
-    fi
-  fi
-elif [ "$GPU_PROFILE" = "auto" ]; then
-  amd_vram_bytes=0
-  for vfile in /sys/class/drm/card*/device/vendor; do
-    [ -f "$vfile" ] || continue
-    if grep -qi "0x1002" "$vfile"; then
-      vram_f="$(dirname "$vfile")/mem_info_vram_total"
-      [ -f "$vram_f" ] && amd_vram_bytes="$(cat "$vram_f" 2>/dev/null || echo 0)"
-      DETECTED_VRAM_MB="$((amd_vram_bytes / 1024 / 1024))"
-      GPU_DESC="AMD RADV (${DETECTED_VRAM_MB} MiB)"
-      GPU_PROFILE="amd"
-      break
-    fi
-  done
-  [ "$GPU_PROFILE" = "auto" ] && GPU_PROFILE="nvidia-8gb"
+if [[ "$GPU_PROFILE" != nvidia-* && "$PRESET" != safe && ( "$UPSCALER_MODE" == dlss || ( "$FG_MODE" == on && "$FG_TYPE" == dlss ) ) ]]; then
+  echo "Для DLSS нужен профиль NVIDIA. Выберите автоматический режим или FSR." >&2
+  exit 2
 fi
 
 # Detect physical CPU core count & SMT sibling topology
@@ -406,16 +394,12 @@ if [ -z "$PHYS_CORES" ] || [ "$PHYS_CORES" -lt 1 ]; then
 fi
 
 if [ -z "${WINE_CPU_TOPOLOGY+x}" ]; then
-  topo=$(for c in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do
-    [ -f "$c" ] && cat "$c"
-  done | sort -t, -k1n -u | tr '\n' ',' | sed 's/,$//')
-  case "$topo" in
-    *-*|"") ;;
-    *) export WINE_CPU_TOPOLOGY="$(nproc):$topo" ;;
-  esac
+  victory_cpu_topology /sys/devices/system/cpu "$(nproc)"
 fi
 
-mkdir -p "$RT"/{pfx,cache/vkd3d,cache/nvidia,data,logs,saves-backup}
+if (( ! DRY_RUN )); then
+  mkdir -p "$RT"/{pfx,cache/vkd3d,cache/nvidia,data,logs,saves-backup}
+fi
 
 export PATH="$PROTON/bin:$PATH"
 PATCHED_WS="${PATCHED_WINESERVER:-}"
@@ -501,6 +485,7 @@ if [ -f "$MENU_SETTINGS_FILE" ]; then
     k="${k%"${k##*[![:space:]]}"}"
     v="${v#"${v%%[![:space:]]*}"}"
     v="${v%"${v##*[![:space:]]}"}"
+    [[ "$k" =~ ^VICTORY_[A-Z0-9_]+$ ]] || continue
     case "$k" in
       VICTORY_MENU_MNK)
         [ "$v" = "1" ] && MNK_ENABLE=1
@@ -659,6 +644,7 @@ fi
 
 # Authoritative VIctory-NVIDIA v2026.11.29.05 settings + Linux 8 GB fixes
 if [ "$PRESET" = "safe" ]; then
+  export VICTORY_GPU_DETILE=0 VICTORY_STAGING_GUARD=0
   d VICTORY_THIN 0
   d VICTORY_RELAY 1
   d VICTORY_CARD_STEPS 0
@@ -699,6 +685,7 @@ else
   d VICTORY_RIPE_BLOCKS 0
   d VICTORY_TEXTURE_NO_WAIT 1
   d VICTORY_TEXTURE_CATCHUP 1
+  d VICTORY_STAGING_GUARD 1
   d VICTORY_TEXTURE_STAGE_MS 24
   d VICTORY_LEVELS_ON_DEMAND 0
   d VICTORY_PRELUDE_UPLOADS 1
@@ -812,7 +799,7 @@ case "$GPU_PROFILE" in
     d VICTORY_DYNAMIC_SLOTS 393216
     d VICTORY_TEXTURE_ROOM_PERCENT 86
     ;;
-  amd)
+  amd|generic)
     d VICTORY_CARD_BUFFERS_MIN_KB 64
     d VICTORY_PLACED_ORDER 1
     d VICTORY_DYNAMIC_SLOTS 393216
@@ -833,7 +820,7 @@ esac
 if [ "$MNK_ENABLE" = 1 ] || [ "${VICTORY_MNK:-0}" = "1" ]; then
   export VICTORY_MNK=1
   if [ -z "${VICTORY_MNK_BINDINGS+x}" ]; then
-    if [ ! -f "$RT/bindings.ini" ] && [ -f "$REPO_ROOT/bindings.ini" ]; then
+    if [ "$DRY_RUN" = 0 ] && [ ! -f "$RT/bindings.ini" ] && [ -f "$REPO_ROOT/bindings.ini" ]; then
       cp -f "$REPO_ROOT/bindings.ini" "$RT/bindings.ini"
     fi
     if [ -f "$RT/bindings.ini" ]; then
@@ -1048,6 +1035,7 @@ fi
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "=== DRY RUN ==="
+  echo "Nightly: $(cat "$SCRIPT_DIR/version.txt") | BENCH=$BENCH | STAGING_GUARD=${VICTORY_STAGING_GUARD:-0} | GPU_DETILE=${VICTORY_GPU_DETILE:-0}"
   echo "Action / Profile:  $ACTION | $PRESET (console=$CONSOLE_MODE, gamescope=$USE_GAMESCOPE, gamemode=$USE_GAMEMODE, mangohud=$USE_MANGOHUD)"
   echo "GPU / BAR1:        $GPU_DESC -> $GPU_PROFILE (VRAM=${DETECTED_VRAM_MB} MiB, BAR1=${DETECTED_BAR1_MB:-0} MiB)"
   echo "CPU:               ${PHYS_CORES} physical cores | topology=${WINE_CPU_TOPOLOGY:-auto} | PIPE_WORKERS=$VICTORY_PIPELINE_WORKERS | LAND_THREADS=$VICTORY_LAND_THREADS"
@@ -1066,14 +1054,19 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
-# Preserve rolling 5-copy backup of user save data (never delete data itself)
-if [ "$ACTION" = "run" ] && [ -d "$RT/data" ] && [ -n "$(ls -A "$RT/data" 2>/dev/null)" ]; then
-  ts="$(date +%Y%m%d-%H%M%S)"
-  cp -a "$RT/data" "$RT/saves-backup/save-$ts"
-  ls -1dt "$RT/saves-backup"/save-* 2>/dev/null | tail -n +6 | xargs -r rm -rf
+# Удалять можно только каталоги резервных копий, созданные самим лаунчером.
+if [[ "$ACTION" == run && -n "$(ls -A "$RT/data")" ]]; then
+  command -v python3 >/dev/null || { echo "Для резервной копии нужен Python 3." >&2; exit 1; }
+  python3 "$SCRIPT_DIR/saves.py" "$RT"
 fi
 
-LOG="$RT/logs/${ACTION}-$(date +%Y%m%d-%H%M%S)-$PRESET.log"
+RUN_ID="${ACTION}-$(date +%Y%m%d-%H%M%S)-$$-$PRESET"
+LOG="$RT/logs/$RUN_ID.log"
+if (( BENCH )); then
+  CSV="$RT/logs/$RUN_ID.csv"
+  export VICTORY_BENCH_CSV="$(wpath "$CSV")"
+  printf 'Для отчёта после выхода выполните\n  python3 %q %q --last 120\n' "$REPO_ROOT/tools/report.py" "$CSV"
+fi
 echo "Launching [action=$ACTION | profile=$PRESET | console=$CONSOLE_MODE | gpu=$GPU_PROFILE | dlss=${VICTORY_DLSS:-0}:${VICTORY_DLSS_MODE:-off} | fg=${RESOLVED_FG_TYPE:-off}]"
 echo "Log: $LOG"
 

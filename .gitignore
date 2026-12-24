@@ -91,3 +91,7 @@ Thumbs.db
 
 __pycache__/
 *.pyc
+
+# Локальные настройки, сохранения и замеры Linux
+/runtime/
+/mutant-runtime/

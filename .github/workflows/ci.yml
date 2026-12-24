@@ -40,8 +40,32 @@ jobs:
       - name: Core crate tests
         run: cargo test -p victory-formats -p victory-shader -p victory-pipeline --locked
 
-      - name: Shell script syntax check
-        run: bash -n linux/play.sh linux/build.sh linux/fetch-tables.sh linux/fetch-upscalers.sh linux/install.sh linux/launcher.sh
+      - name: Проверка скриптов и установки без сети
+        run: |
+          for f in linux/*.sh linux/wineserver/*.sh scripts/*.sh tests/linux/*.sh; do
+            bash -n "$f"
+          done
+          bash tests/linux/nightly.sh
 
-      - name: Python tooling syntax check
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile tools/bench_parse.py tools/test_helper.py linux/victory-launcher.py
+      - name: Проверка лаунчера и отчётов
+        run: |
+          python3 -m py_compile tools/bench_parse.py tools/test_helper.py linux/*.py tools/report.py
+          python3 -B tests/linux/test_nightly.py
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Память, планировщик, текстуры и время кадра
+        run: cargo test --locked -p victory-gpu --lib -- gpudetile:: upload:: cores:: memguard:: residency:: host::frame_log:: streamline::fsr:: pool::tests:: catchup staging_budget
+      - name: Проверка сборки под Proton
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          cargo build --locked --release -p victory
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tag = (Get-Content linux/version.txt -Raw).Trim().TrimStart('v')
+          if ((& .\target\release\victory.exe --version) -ne "victory $tag") { throw "Версии не совпадают" }
