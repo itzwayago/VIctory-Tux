@@ -454,6 +454,10 @@ def create_window(m, api, app):
                     else:
                         item.setChecked(value)
                     disabled = (key in ("gpu_detile", "frame_gen", "fg_type", "upscaler", "scale_mode") and self.cfg.profile == "safe")
+                    disabled |= key in ("fps_cap", "wine_reserved_pages") and self.cfg.profile == "safe"
+                    disabled |= key == "split_pacing" and not m.split_available(self.cfg)
+                    if key == "split_pacing" and disabled:
+                        item.setChecked(False)
                     disabled |= key == "scale_mode" and self.cfg.upscaler in ("off", "auto")
                     disabled |= key == "fg_type" and not (self.cfg.frame_gen == "on" or
                                 (self.cfg.frame_gen == "auto" and self.cfg.profile == "framegen"))
@@ -515,7 +519,10 @@ def create_window(m, api, app):
             self.option(box, "frame_gen", "Frame generation", "Generate additional frames between rendered frames.", "layers", AUTO)
             self.option(box, "fg_type", "Frame generator", "Requires matching SDK libraries.", "box", [
                 ("Automatic", "auto"), ("FSR 3", "fsr"), ("DLSS-G", "dlss")])
-            self.option(box, "fps60", "60 FPS target", "Request a 16.67 ms frame interval.", "speed")
+            self.option(box, "fps_cap", "Frame rate target", "Set the same limit for the game and frame clock.", "speed",
+                        [("Profile default", "auto"), ("Uncapped", "off")] +
+                        [(f"{rate} FPS", str(rate)) for rate in (30, 40, 45, 50, 60, 72, 90, 120)])
+            self.option(box, "split_pacing", "Split frame pacing", "Experimental. Choose a cap and turn off frame generation.", "clock")
             section(area, "Lighting & textures")
             box = panel(area)
             self.option(box, "rt_shadows", "Ray tracing", "Enable the hardware ray tracing path.", "spark")
@@ -527,6 +534,7 @@ def create_window(m, api, app):
             self.advanced.setVisible(False)
             area.addWidget(self.advanced)
             box = panel(layout(self.advanced, True))
+            self.option(box, "wine_reserved_pages", "Reserve pages on Wine", "Experimental. Commit memory as views are mapped. Test separately.")
             self.option(box, "skip_probes", "Skip distant probes", "Only applies with ambient lighting on and ray tracing off.")
             self.option(box, "sampled_evict", "Sampled eviction", "Experimental. Can cause flickering foliage.")
             self.option(box, "face_fix", "Face texture fix", "Keep an additional compute pass enabled.")
@@ -566,13 +574,18 @@ def create_window(m, api, app):
             self.option(box, "bench", "Capture frame times", "Save a local CSV for each game session. No uploads.", "wave")
             section(area, "Frame report")
             box = panel(area)
+            self.last_capture = None
             self.capture_name = label("No capture selected", "meta")
             pick = layout(padding=(0, 14, 0, 14), gap=10)
             pick.addWidget(icon("file", MINT, 21))
+            self.capture_name.setTextFormat(C.Qt.TextFormat.PlainText)
             self.capture_name.setMinimumWidth(60)
             self.capture_name.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
             pick.addWidget(self.capture_name, 1)
-            pick.addWidget(button("View frame report", self.report, "folder"))
+            pick.addWidget(button("Open capture", self.report, "folder"))
+            self.compare = button("Compare with baseline", self.compare_capture, "layers")
+            self.compare.setEnabled(False)
+            pick.addWidget(self.compare)
             box.addLayout(pick)
             box.addWidget(rule())
             self.stats = {}
@@ -586,7 +599,7 @@ def create_window(m, api, app):
             box.addLayout(stats)
             box.addWidget(rule())
             footer = layout(padding=(0, 10, 0, 10), gap=10)
-            self.duration = label("Choose a CSV to inspect the last 120 seconds.", "meta", True)
+            self.duration = label("Open a Tux CSV or LARP frame times in µs. Reports use the last 120 seconds.", "meta", True)
             footer.addWidget(self.duration, 1)
             self.copy = button("Copy JSON", self.copy_report, "copy")
             self.copy.setEnabled(False)
@@ -679,8 +692,8 @@ def create_window(m, api, app):
             checks = m.inspect_runtime(self.rt(), Path(self.cfg.game_dir or m.default_game_dir()).expanduser())
             if self.cfg.proton_dir:
                 path = Path(self.cfg.proton_dir).expanduser()
-                checks["Proton"] = (any(all((path / root / name).is_file() for name in ("wine", "wineserver"))
-                                        for root in ("files/bin", "bin")), str(path))
+                from proton_runner import usable
+                checks["Proton"] = (usable(path), str(path))
             required = ("victory.exe", "Game EXE", "Proton", "d3dcompiler_47")
             missing = []
             for name, (ok, info) in checks.items():
@@ -774,22 +787,49 @@ def create_window(m, api, app):
                     self.alert(str(exc))
 
         def report(self):
-            file, _ = W.QFileDialog.getOpenFileName(self, "Select a capture", str(self.rt() / "logs"), "Frame times (*.csv)")
+            self.select_capture(False)
+
+        def compare_capture(self):
+            if self.last_capture:
+                self.select_capture(True)
+
+        def select_capture(self, baseline):
+            if self.proc is not None:
+                return
+            title = "Choose a baseline" if baseline else "Choose a capture"
+            file, _ = W.QFileDialog.getOpenFileName(self, title, str(self.rt() / "logs"),
+                                                   "Frame times (*.csv *.txt *.log *.us);;All files (*)")
             if file:
-                self.start([sys.executable, str(m.REPO_ROOT/"tools"/"report.py"), file, "--last", "120"], report=Path(file).name)
+                current = self.last_capture if baseline else file
+                command = [sys.executable, str(m.REPO_ROOT/"tools"/"report.py"), current, "--last", "120"]
+                if baseline:
+                    command.extend(["--baseline", file])
+                self.start(command, report=(current, file if baseline else None))
 
         def copy_report(self):
             app.clipboard().setText(self.report_text)
             self.copy.setText("Copied")
             C.QTimer.singleShot(1700, lambda: self.copy.setText("Copy JSON"))
 
-        def show_report(self, text, name):
+        def show_report(self, text, selection):
             report = json.loads(text)
             data = report["session"]
             for key, item in self.stats.items():
                 item.setText(str(data[key]) if data[key] is not None else "—")
-            self.duration.setText(f"{data['frames']:,} frames  ·  {data['duration_s']:.1f} seconds" +
-                                  ("  ·  Short capture" if data["short_capture"] else ""))
+            current, baseline = selection
+            formats = {"tux-csv": "Tux CSV", "larp-us": "LARP µs"}
+            name = Path(current).name
+            detail = f"{formats[data['format']]}  ·  {data['frames']:,} frames  ·  {data['duration_s']:.1f} s"
+            if data["short_capture"]:
+                detail += "  ·  Short capture"
+            if baseline:
+                name += f"  vs  {Path(baseline).name}"
+                detail += f"  vs  {formats[report['baseline']['format']]}  ·  FPS {report['avg_fps_delta_pct']:+.1f}%"
+                if "p99_ms_delta_pct" in report:
+                    detail += f"  ·  P99 {report['p99_ms_delta_pct']:+.1f}%"
+            self.last_capture = current
+            self.compare.setEnabled(not data["short_capture"])
+            self.duration.setText(detail)
             self.report_text = json.dumps(report, indent=2)
             self.capture_name.setText(name)
             self.capture_name.setToolTip(name)

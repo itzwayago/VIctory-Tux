@@ -52,6 +52,22 @@ out="$(bash linux/play.sh balanced --gpu=amd --bench --gpu-detile --mnk "${args[
 out="$(bash linux/play.sh safe --gpu=generic --gpu-detile "${args[@]}")"
 [[ "$out" == *"STAGING_GUARD=0 | GPU_DETILE=0"* ]]
 if bash linux/play.sh --gpu=amd --dlss "${args[@]}" >/dev/null 2>&1; then exit 1; fi
+for pair in 30:33.333 40:25.000 45:22.222 50:20.000 60:16.667 72:13.889 90:11.111 120:8.333; do
+  rate="${pair%:*}"
+  out="$(bash linux/play.sh balanced --gpu=amd --no-fg "--fps=$rate" --split-pacing --wine-reserved-pages "${args[@]}")"
+  [[ "$out" == *"TITLE_FPS=$rate | INTERVAL_MS=${pair#*:} | SPLIT=1 | WINE_RESERVE=1"* ]]
+done
+out="$(bash linux/play.sh balanced --gpu=amd --fps60 "${args[@]}")"
+[[ "$out" == *"TITLE_FPS=60 | INTERVAL_MS=16.667 | SPLIT=0 | WINE_RESERVE=0"* ]]
+out="$(bash linux/play.sh balanced --gpu=amd --fps=off --split-pacing "${args[@]}")"
+[[ "$out" == *"TITLE_FPS=0 | INTERVAL_MS=0 | SPLIT=0"* ]]
+out="$(bash linux/play.sh safe --gpu=amd --fps=60 --split-pacing --wine-reserved-pages "${args[@]}")"
+[[ "$out" == *"SPLIT=0 | WINE_RESERVE=0"* ]]
+mkdir -p "$rt/bin/ffx"
+touch "$rt/bin/ffx/amd_fidelityfx_loader_dx12.dll" "$rt/bin/ffx/amd_fidelityfx_framegeneration_dx12.dll"
+out="$(bash linux/play.sh framegen --gpu=amd --fg-type=fsr --fps=40 --split-pacing "${args[@]}")"
+[[ "$out" == *"TITLE_FPS=40 | INTERVAL_MS=25.000 | SPLIT=0"* ]]
+if bash linux/play.sh --fps=59 "${args[@]}" >/dev/null 2>&1; then exit 1; fi
 cat > "$tmp/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -eu

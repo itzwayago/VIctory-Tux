@@ -22,6 +22,7 @@ def module(path):
 
 report = module("tools/report.py")
 saves = module("linux/saves.py")
+runner = module("linux/proton_runner.py")
 ui = module("linux/victory-launcher.py")
 
 
@@ -76,6 +77,75 @@ class Nightly(unittest.TestCase):
         self.assertNotIn("private", output)
         self.assertNotIn(str(self.root), output)
         self.assertEqual(json.loads(output)["avg_fps_delta_pct"], 100)
+
+    def test_rdna_and_tux_baselines_use_the_same_units(self):
+        capture = self.capture([20] * 6000)
+        baseline = self.root / "private.us"
+        baseline.write_text("# private route\n" + "25000\n" * 2400 + "# halfway\n" + "25000\n" * 2400)
+        output = subprocess.check_output([sys.executable, report.__file__, capture, "--baseline", baseline], text=True)
+        self.assertNotIn("private", output)
+        result = json.loads(output)
+        self.assertEqual(result["baseline"]["format"], "larp-us")
+        self.assertIsNone(result["baseline"]["zero_draw_frames"])
+        self.assertEqual(result["session"]["format"], "tux-csv")
+        self.assertEqual(result["avg_fps_delta_pct"], 25)
+        self.assertEqual(result["low_1pct_fps_delta_pct"], 25)
+        self.assertEqual(result["p99_ms_delta_pct"], -20)
+        self.assertEqual(report.summarize(baseline, last=1, skip=119)["frames"], 40)
+
+    def test_reject_invalid_larp_inputs_and_short_comparisons(self):
+        capture = self.root / "frame times.log"
+        for text in ("# only", "0", "16.66", "-20", "12,34", "10000\n# test\nabc", "inf", "1_000"):
+            capture.write_text(text)
+            with self.assertRaises(ValueError):
+                report.summarize(capture)
+        capture.write_text("16667\n")
+        self.assertEqual(report.summarize(capture)["p99_ms"], 16.667)
+        result = subprocess.run([sys.executable, report.__file__, capture, "--baseline", capture], capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"full window", result.stderr)
+
+    def test_runner_order_and_incomplete_installations(self):
+        steam = self.root / "compatibilitytools.d"
+        def make(name, complete=True):
+            path = steam / name
+            binaries = path / "files/bin"
+            binaries.mkdir(parents=True)
+            for program in (["wine", "wineserver"] if complete else ["wine"]):
+                exe = binaries / program
+                exe.touch()
+                exe.chmod(0o755)
+            return path.resolve()
+        def choose():
+            return runner.discover(self.root, roots=[self.root / "missing", steam])
+        old = make("GE-Proton11-9")
+        broken = make("GE-Proton12-4", False)
+        self.assertEqual(choose(), old)
+        self.assertIsNone(runner.discover(self.root, str(broken)))
+        cachy = make("proton-cachyos-nightly")
+        self.assertEqual(choose(), cachy)
+        experimental = make("Proton - Experimental")
+        self.assertEqual(choose(), experimental)
+        ge = make("GE-Proton11-16")
+        self.assertEqual(choose(), ge)
+        self.assertEqual(runner.discover(self.root, str(old)), old)
+        latest = make("GE-Proton11-102")
+        self.assertEqual(choose(), latest)
+
+    def test_legacy_fps_and_profile_guards(self):
+        settings = self.root / "launcher-ui.json"
+        settings.write_text('{"fps60":true,"split_pacing":true,"wine_reserved_pages":true}')
+        cfg = ui.load_config(self.root)
+        self.assertEqual(cfg.fps_cap, "60")
+        self.assertTrue({"--fps=60", "--split-pacing", "--wine-reserved-pages"}.issubset(ui.build_play_args(cfg)))
+        cfg.profile = "framegen"
+        self.assertNotIn("--split-pacing", ui.build_play_args(cfg))
+        cfg.frame_gen = "off"
+        self.assertIn("--split-pacing", ui.build_play_args(cfg))
+        cfg.profile = "safe"
+        self.assertFalse({"--fps=60", "--split-pacing", "--wine-reserved-pages"}.intersection(ui.build_play_args(cfg)))
+        settings.write_text('{"fps60":true,"fps_cap":"-100"}')
+        self.assertEqual(ui.load_config(self.root).fps_cap, "auto")
 
     def test_old_settings_round_trip(self):
         (self.root / "launcher-ui.json").write_text('{"profile":"perf","fg_type":"fsr3","bench":"no"}')

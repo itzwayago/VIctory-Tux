@@ -2,6 +2,16 @@
 
 All notable changes to **VIctory-Tux** are documented in this file.
 
+## [v0.9.0-nightly.20261225.3] - 2026-12-25
+
+Linux gameplay is unverified. Please [compare two runs](docs/NIGHTLY.md#test-one-change-at-a-time) on Radeon or GeForce and report regressions.
+
+- Added opt-in split frame pacing for capped direct presents and a separate Wine memory reservation experiment.
+- Added eight FPS targets and an uncapped setting. The 60 FPS setting used to leave the title at 59.
+- Added local A/B reports for Tux CSV and LARP microsecond captures, including FPS, 1% low and P99 deltas.
+- Shared automatic Proton selection across the GUI, installer and play script. Kept manual overrides.
+- Added timer, queue, memory, runner selection and cross-format tests.
+
 ## [v0.9.0-nightly.20261225.2] - 2026-12-25
 
 Launcher only. The runtime and performance settings in play.sh are unchanged.

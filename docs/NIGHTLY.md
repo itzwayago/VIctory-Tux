@@ -1,5 +1,37 @@
 # 0.9.0 nightly · December 25, 2026
 
+## Nightly 03 needs Linux testers
+
+I no longer have my original Fedora and RTX 2060 SUPER machine. I can check the build, launcher, timers, data formats and memory tests here. I still need Linux users to check startup, frame delivery and stability under Proton. Please [report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) or [describe a launch failure](https://github.com/itzwayago/VIctory-Tux/issues/new?template=bug-report.yml). No performance gain has been measured for this build.
+
+### Test one change at a time
+
+1. Use a separate runtime and keep the same Proton version, resolution, upscaler, driver and save throughout. Warm the shader cache. Choose a cap you usually exceed.
+2. Run the first command, drive a repeatable route for a little over two minutes and quit immediately. Repeat with the second command.
+3. Open the second capture under **Benchmarks**. Choose **Compare with baseline** and select the first file. Copy the JSON and include the actual route, settings and hardware. Report visible judder even if the numbers look good.
+
+```bash
+bash linux/play.sh balanced --fps=40 --no-fg --bench --no-split-pacing
+bash linux/play.sh balanced --fps=40 --no-fg --bench --split-pacing
+python3 tools/report.py second.csv --baseline first.csv --last 120
+```
+
+**Pacing.** `--fps=` takes `30`, `40`, `45`, `50`, `60`, `72`, `90`, `120` or `off`. The last choice removes both caps. Without an explicit target, the normal profile keeps its previous timing. `--fps60` and older launcher settings still work. Split pacing shares one deadline between a blocking flip and the final direct Present. It estimates the time needed to prepare a frame, reserves up to 6 ms and drops the old schedule after a stall. Look for `Split frame pacing reached the direct presenter` in the runtime log. Disabled by default, with frame generation, in Diagnostics and without a cap.
+
+**Wine memory.** For a separate stability test use `--wine-reserved-pages` with split pacing off. Repeat the same route with `--no-wine-reserved-pages`. This changes anonymous physical sections on Wine to reserve memory and commit views when mapped. A configured sparse file pool keeps its existing behavior. Report any change in launch failures, freezes or texture corruption. Stop using the option if a regression appears.
+
+**Proton.** The GUI, installer and play script now check for both Wine and wineserver. Auto selection prefers GE-Proton 11-16 or newer, Proton Experimental, CachyOS, older GE and finally other Steam builds. Choose a directory on the System page or set `VICTORY_PROTON_DIR` to keep a particular build.
+
+### Compare Tux with VODKA RDNA
+
+On a build that supports `LARP_FRAMETIMES`, record to a fresh file. The recorder appends a positive integer in microseconds per interval. Comments starting with `#` mark segments. The importer skips those labels and treats the file as one timeline. Never append two runs to the same file. Tux records CSV. Open either format as the session or baseline.
+
+```bash
+python3 tools/report.py tux.csv --baseline rdna.us --last 120 --out comparison.json
+```
+
+Each delta is relative to the baseline. Higher FPS and lower P99 milliseconds are preferable. With frame generation off, both logs measure time between presents, but the two runtimes may sample at different points. Match scene, graphics, cap, warmup and driver manually. An imported file has no draw counts, so the report returns `null` for that metric. The comparison cannot verify the settings or tell whether the frame reached the monitor.
+
 ## What changed in the runtime
 
 Tux still runs a Windows executable through Proton. The launcher selects a profile, prepares an isolated Wine prefix and passes settings to the runtime. The Rust host manages the Direct3D queues, memory residency, texture upload and presentation. Replacing it with LARP wholesale would change the configuration, renderer and launcher contracts at once.
@@ -22,7 +54,7 @@ python3 tools/report.py second.csv --baseline first.csv --last 120 --out compari
 
 Use the actual filenames printed by the launcher. Each CSV comes from the host present loop. This measures source frame intervals, not a display capture. The report uses complete frames in the last window. `--skip 60` excludes the first minute. The tool cannot identify menus, loading screens or a change of scene. Keep resolution, route, driver, cache and frame cap fixed. For a meaningful result, repeat each run and include the settings.
 
-Average FPS is the frame count divided by total frame time. The 1% low is the reciprocal of the mean interval of the slowest 1% of frames, rounded up to a whole frame count. It is omitted below 100 frames. The 95th and 99th percentiles are nearest-rank frame times. Frames over 50 and 100 ms are counted even when no draws were recorded. Comparisons reject short captures. JSON contains numbers and a schema identifier only.
+Average FPS is the frame count divided by total frame time. The 1% low is the reciprocal of the mean interval of the slowest 1% of frames, rounded up to a whole frame count. It is omitted below 100 frames. The 95th and 99th percentiles are nearest-rank frame times. Frames over 50 and 100 ms are counted even when no draws were recorded. Comparisons reject short captures. JSON includes metrics and format identifiers. It omits file paths and marker text.
 
 ## Build and checks
 
@@ -39,6 +71,9 @@ The Windows CI job also checks selected GPU, memory and scheduling tests. Softwa
 
 ## Source notes
 
+* [VODKA 0.9.2, SKUZA and contributors](https://git.gtahub.st/github/git.vodka.build--skuza--vodka/src/commit/330ec3044bb28214297d22537148ecd81efd78fd) · GPL-3.0-or-later. Adapted the split deadline to the VIctory queue and host presenter, and the runner selection to Tux's local CachyOS paths. Both experimental runtime options are opt-in here.
+* The Wine reservation change follows timsan's VODKA PR 23, credited there to [jfm1894's LarpCity PR 6330](https://github.com/larpcity/larp/pull/6330). Tux keeps its own commit and file-backed paths.
+* [RDNA frame time writer](https://git.gtahub.st/VGLALALA/vodka-rdna/src/tag/v1.5.0-pre.4/crates/larp-gpu/src/frametimes.rs) defines the microsecond format accepted by the new importer.
 * [Darner, TrustNo1 and contributors](https://git.gtahub.st/github/codefloe.com--TrustNo1--Outdated-Darner/src/commit/e6245bf56fc5e904a8553c7b4198d8312bc9cbf0) · GPL-3.0-or-later. Adapted worker priorities, upload retry handling, commit accounting, wide texture loads, tests and FidelityFX fallback to VIctory APIs.
 * [VODKA RDNA pre.4](https://git.gtahub.st/VGLALALA/vodka-rdna/src/tag/v1.5.0-pre.4) and [proposed change 27](https://git.gtahub.st/VGLALALA/vodka-rdna/pulls/27) informed the streaming guard and group layout. The 30-frame guard is a Tux implementation. It does not import the LARP pager or its texture replacement data.
 * [Larp More Better 0.8.1](https://git.gtahub.st/larp-more-better/larp-more-better/releases/tag/v0.8.1) was reviewed for its pressure handling. Its heap allocator, shader replacements and cache formats were not transplanted.

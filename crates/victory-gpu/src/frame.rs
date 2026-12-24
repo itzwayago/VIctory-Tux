@@ -16,6 +16,8 @@
 //! would otherwise keep to its 30 with a limiter of its own.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub(crate) mod cadence;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -64,7 +66,12 @@ fn parse_ms(spec: &str) -> Option<Duration> {
     Some(Duration::from_nanos((ms * 1e6).round() as u64))
 }
 
+const FLIP: u32 = 2;
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
 struct Clock {
+    epoch: u64,
+    cadence: cadence::Cadence,
     start: Instant,
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
@@ -122,7 +129,14 @@ pub(crate) extern "system" fn set_interval(
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
-    *clock() = Some(Clock {
+    let mut slot = clock();
+    if cadence::enabled() && !interval.is_zero() && cadence::direct()
+        && slot.as_ref().is_some_and(|c| c.interval == interval) {
+        return S_OK;
+    }
+    *slot = Some(Clock {
+        epoch: EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1),
+        cadence: cadence::Cadence::default(),
         start: Instant::now(),
         interval,
         first,
@@ -163,10 +177,17 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
+#[cfg(test)]
 fn next_tick(kind: u32) -> (u64, Duration) {
-    let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
+    let mut c = clock();
+    next_tick_at(&mut c, kind, Instant::now())
+}
+
+fn next_tick_at(slot: &mut Option<Clock>, kind: u32, now: Instant) -> (u64, Duration) {
+    let c = slot.get_or_insert_with(|| Clock {
+        epoch: EPOCH.load(Ordering::Acquire),
+        cadence: cadence::Cadence::default(),
+        start: now,
         interval: asked().or_else(interval_override).unwrap_or(SIXTIETH),
         first: 0,
     });
@@ -175,7 +196,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         let tick = last(kind).load(Ordering::Relaxed) + 1;
         return (tick, Duration::ZERO);
     }
-    let elapsed = c.start.elapsed().as_nanos();
+    let elapsed = now.saturating_duration_since(c.start).as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick =
         (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
@@ -184,6 +205,19 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
     )
+}
+
+/// Consume once at queue entry, before an empty or held present can return.
+#[cfg(windows)]
+pub(crate) fn take_gate() -> Option<cadence::Gate> {
+    if !cadence::enabled() {
+        return None;
+    }
+    clock().as_mut()?.cadence.take()
+}
+
+fn eligible(kind: u32, interval: Duration, limit: Duration) -> bool {
+    kind == FLIP && limit >= interval && interval >= Duration::from_millis(4)
 }
 
 /// Device method: blocks until the next tick (or the time-out); an origin
@@ -199,7 +233,9 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
+    let mut slot = clock();
+    let began = Instant::now();
+    let (mut tick, mut wait) = next_tick_at(&mut slot, kind, began);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
     // for it ended (a frame took longer than a tick) ends at once, on the
@@ -215,12 +251,32 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    let mut split = None;
+    if cadence::enabled() && let Some(c) = slot.as_mut()
+        && eligible(kind, c.interval, limit) && wait <= limit
+    {
+        if cadence::direct() && limit >= c.interval + Duration::from_millis(6) {
+            let release = c.cadence.plan(began, c.interval, wait);
+            split = Some((c.epoch, c.cadence.serial, release));
+            wait = release.saturating_duration_since(began);
+        } else {
+            c.cadence.reset();
+        }
+    }
+    drop(slot);
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        if !wait.is_zero() {
+        if let Some((epoch, serial, release)) = split {
+            cadence::wait_until(release);
+            if let Some(c) = clock().as_mut()
+                && c.epoch == epoch && c.cadence.serial == serial
+            {
+                c.cadence.arm(epoch, release);
+            }
+        } else if !wait.is_zero() {
             std::thread::sleep(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
@@ -396,6 +452,62 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_blocking_flip_can_split_its_deadline() {
+        let interval = Duration::from_millis(16);
+        assert!(eligible(FLIP, interval, interval));
+        assert!(!eligible(FLIP, Duration::ZERO, interval));
+        assert!(!eligible(FLIP, interval, Duration::ZERO));
+        assert!(!eligible(FLIP, Duration::from_millis(3), interval));
+        for other in [0, 1, 3, 99] {
+            assert!(!eligible(other, interval, interval));
+        }
+    }
+
+    // Use a fresh process for each switch combination. The clock and environment
+    // are process-wide and other tests may be executing at the same time.
+    #[cfg(windows)]
+    #[test]
+    fn split_gate_reaches_only_direct_capped_flips() {
+        if let Ok(case) = std::env::var("TUX_TEST_FLIP") {
+            let null = std::ptr::null();
+            let mut token = 0;
+            assert_eq!(set_interval(null, null, 25_000, 1, 0), S_OK);
+            let _ = wait(null, ORIGIN, 0, std::ptr::null(), 0, &mut token);
+            assert!(take_gate().is_none());
+            assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
+            let gate = take_gate();
+            assert_eq!(gate.is_some(), case == "direct");
+            assert!(take_gate().is_none());
+            if let Some(gate) = gate {
+                gate.arrive().unwrap().finish(true);
+                assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
+                let stale = take_gate().unwrap();
+                set_interval(null, null, 33_333, 1, 0);
+                assert!(stale.arrive().is_none());
+            }
+            return;
+        }
+        for case in ["direct", "off", "uncapped", "fsr", "dlss"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "frame::tests::split_gate_reaches_only_direct_capped_flips"])
+                .env("TUX_TEST_FLIP", case)
+                .env("VICTORY_PRESENT_GATE", if case == "off" { "0" } else { "1" })
+                .env_remove("VICTORY_FRAME_INTERVAL_US")
+                .env_remove("VICTORY_FRAME_INTERVAL_MS")
+                .env_remove("VICTORY_FRAMEGEN")
+                .env_remove("VICTORY_FSR_FRAMEGEN");
+            match case {
+                "uncapped" => { child.env("VICTORY_FRAME_INTERVAL_MS", "0"); }
+                "fsr" => { child.env("VICTORY_FSR_FRAMEGEN", "4"); }
+                "dlss" => { child.env("VICTORY_FRAMEGEN", "1"); }
+                _ => {}
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success(), "{case}: {}", String::from_utf8_lossy(&result.stdout));
+        }
+    }
 
     #[test]
     fn the_switch_reads_milliseconds() {

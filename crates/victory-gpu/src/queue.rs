@@ -1249,6 +1249,8 @@ extern "system" fn present(
     let _ = this;
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
+    #[cfg(windows)]
+    let gate = crate::frame::take_gate();
     let called = crate::timeline::span("the title's Present");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
@@ -1370,7 +1372,7 @@ extern "system" fn present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, video, placement },
+            Shown { gate, frame, resource, video, placement },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1410,7 +1412,7 @@ extern "system" fn present(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, video, placement },
+            Shown { gate, frame, resource: resource as usize, video, placement },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1490,8 +1492,8 @@ fn frame_ends() {
 /// The frame a present shows, the title's resource it shows, and whether
 /// that frame was classed as a movie at the title's Present.
 #[cfg(windows)]
-#[derive(Clone, Copy)]
 struct Shown {
+    gate: Option<crate::frame::cadence::Gate>,
     frame: u64,
     resource: usize,
     video: bool,
@@ -1523,7 +1525,7 @@ fn show_planes(
     if held(what.frame) {
         return;
     }
-    let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video);
+    let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video, what.gate);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
@@ -1858,6 +1860,11 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    // Present and signal scan the process-wide WAITING list. Another test can
+    // retain a line during its scan or force a pending fence on an unrelated queue.
+    #[cfg(windows)]
+    static WAITING_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_queue_table_has_room_after_its_last_method() {
         crate::object::assert_room::<QUEUE, 46>(&super::FUNCTIONS, 38);
@@ -1956,6 +1963,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_present_keeps_another_queues_wait_for_one_frame() {
+        let _isolated = lock(&WAITING_TEST);
         let null = std::ptr::null();
         let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
         let compute = QueueDesc { kind: 2, ..desc };
@@ -1990,6 +1998,8 @@ mod tests {
 
     #[test]
     fn queue_signals_complete_at_once() {
+        #[cfg(windows)]
+        let _isolated = lock(&WAITING_TEST);
         let null = std::ptr::null();
         let desc = QueueDesc {
             kind: 0,
@@ -2134,6 +2144,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_line_in_hand_outlives_its_queue_and_is_retired() {
+        let _isolated = lock(&WAITING_TEST);
         let q = new_queue();
         lock(&queue(q).held.commands).push(Held::Run(vec![], vec![]));
         register(q);
@@ -2157,6 +2168,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_retired_line_is_not_run() {
+        let _isolated = lock(&WAITING_TEST);
         let q = new_queue();
         let gate = new_fence();
         wait(q, gate, 1);
@@ -2182,6 +2194,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_queued_wait_or_signal_keeps_its_fence() {
+        let _isolated = lock(&WAITING_TEST);
         let (q, gate, signalled) = (new_queue(), new_fence(), new_fence());
         assert_eq!(refs(gate), 1);
         assert_eq!(wait(q, gate, 1), S_OK);

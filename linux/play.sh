@@ -53,7 +53,9 @@
 #   --mangohud              Enable MangoHud overlay (--mangoapp with gamescope)
 #   --lit / --no-lit        Enable/disable ambient fill (default: on, VICTORY_AMBIENT=0.8, AIR=1)
 #   --rt                    Enable title ray tracing (VICTORY_BVH_MISS=0; drops nodxr from VKD3D_CONFIG)
-#   --fps60                 Raise frame interval cap to 60 FPS (VICTORY_FRAME_INTERVAL_MS=16.667)
+#   --fps=N                 Target 30, 40, 45, 50, 60, 72, 90, 120 or off (--fps60 still works)
+#   --split-pacing          Share a fixed deadline with direct Present (experimental, FG off)
+#   --wine-reserved-pages   Commit anonymous Wine physical pages on demand (experimental)
 #   --dry-run               Print resolved paths and environment without launching
 #   -h, --help              Show this help and exit
 
@@ -116,7 +118,9 @@ MNK_ENABLE=0
 LIT=1
 CLI_LIT_SET=0
 RT_ON=0
-FPS60=0
+FPS_CAP=""
+PACE=""
+RESERVE_PAGES=""
 DRY_RUN=0
 BENCH=0
 
@@ -201,13 +205,22 @@ for arg in "$@"; do
     --lit) LIT=1; CLI_LIT_SET=1 ;;
     --no-lit) LIT=0; CLI_LIT_SET=1 ;;
     --rt) RT_ON=1 ;;
-    --fps60) FPS60=1 ;;
+    --fps60) FPS_CAP=60 ;;
+    --fps=*) FPS_CAP="${arg#*=}"
+      case "$FPS_CAP" in
+        30|40|45|50|60|72|90|120|off) ;;
+        *) echo "Invalid FPS target. Choose 30, 40, 45, 50, 60, 72, 90, 120 or off." >&2; exit 2 ;;
+      esac ;;
+    --split-pacing) PACE=1 ;;
+    --no-split-pacing) PACE=0 ;;
+    --wine-reserved-pages) RESERVE_PAGES=1 ;;
+    --no-wine-reserved-pages) RESERVE_PAGES=0 ;;
     --dry-run) DRY_RUN=1 ;;
     --bench) BENCH=1 ;;
     --gpu-detile) export VICTORY_GPU_DETILE=1 ;;
     --no-gpu-detile) export VICTORY_GPU_DETILE=0 ;;
     -h|--help)
-      sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) EXTRA_ARGS+=("$arg") ;;
@@ -295,24 +308,7 @@ GAME_EXE="$GAME_DIR/game_scarlett_master.exe"
 resolve_proton_root() {
   local spec="$1"
   if [ "$spec" = "auto" ] || [ "$spec" = "v3" ] || [ "$spec" = "nightly" ]; then
-    for cand in \
-      "$BASE/proton-cachyos-nightly" \
-      "$WORKSPACE_ROOT/proton-cachyos-nightly" \
-      "$HOME"/.local/share/Steam/compatibilitytools.d/proton-cachyos* \
-      "$HOME"/.steam/root/compatibilitytools.d/proton-cachyos* \
-      "$HOME"/.local/share/Steam/compatibilitytools.d/GE-Proton* \
-      "$HOME"/.steam/root/compatibilitytools.d/GE-Proton* \
-      "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
-      "$HOME/.steam/steam/steamapps/common/Proton - Experimental" \
-      "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Proton - Experimental" \
-      "$HOME"/.local/share/Steam/steamapps/common/Proton* \
-      "$HOME"/.steam/steam/steamapps/common/Proton*; do
-      if [ -x "$cand/files/bin/wine" ] || [ -x "$cand/bin/wine" ]; then
-        echo "$cand"
-        return 0
-      fi
-    done
-    return 1
+    python3 -B "$SCRIPT_DIR/proton_runner.py" "$BASE" "$spec"
   elif [ "$spec" = "v4-llvm" ] || [ "$spec" = "v4" ]; then
     for cand in "$BASE/proton-cachyos-v4-llvm" "$WORKSPACE_ROOT/proton-cachyos-v4-llvm"; do
       if [ -x "$cand/files/bin/wine" ] || [ -x "$cand/bin/wine" ]; then
@@ -644,7 +640,7 @@ fi
 
 # Authoritative VIctory-NVIDIA v2026.11.29.05 settings + Linux 8 GB fixes
 if [ "$PRESET" = "safe" ]; then
-  export VICTORY_GPU_DETILE=0 VICTORY_STAGING_GUARD=0
+  export VICTORY_GPU_DETILE=0 VICTORY_STAGING_GUARD=0 VICTORY_PRESENT_GATE=0 VICTORY_WINE_RESERVED_PAGES=0
   d VICTORY_THIN 0
   d VICTORY_RELAY 1
   d VICTORY_CARD_STEPS 0
@@ -766,12 +762,23 @@ else
   d VICTORY_ALLOCATOR_TRIM 1
   d VICTORY_BUDGET_PACK 1
 
-  if [ "$FPS60" = 1 ]; then
-    export VICTORY_FRAME_INTERVAL_MS=16.667
+  # Keep the existing profile unless a cap is explicitly selected. A user
+  # override must change both clocks together, even with saved menu defaults.
+  if [[ "$FPS_CAP" == off ]]; then
+    export VICTORY_FRAME_INTERVAL_MS=0 VICTORY_TITLE_FPS=0
+  elif [[ -n "$FPS_CAP" ]]; then
+    cap_us=$(( (1000000 + FPS_CAP / 2) / FPS_CAP ))
+    printf -v VICTORY_FRAME_INTERVAL_MS '%d.%03d' "$((cap_us / 1000))" "$((cap_us % 1000))"
+    export VICTORY_FRAME_INTERVAL_MS VICTORY_TITLE_FPS="$FPS_CAP"
   else
     d VICTORY_FRAME_INTERVAL_MS 0
+    d VICTORY_TITLE_FPS 59
   fi
-  d VICTORY_TITLE_FPS 59
+  if [[ -n "$RESERVE_PAGES" ]]; then export VICTORY_WINE_RESERVED_PAGES="$RESERVE_PAGES"; fi
+  if [[ -n "$PACE" ]]; then export VICTORY_PRESENT_GATE="$PACE"; fi
+  if [[ "$FG_MODE" == on || "$VICTORY_FRAME_INTERVAL_MS" == 0 ]]; then
+    export VICTORY_PRESENT_GATE=0
+  fi
   d VICTORY_TEARING 1
   d VICTORY_D3D12_DRED faults
 fi
@@ -1036,6 +1043,7 @@ fi
 if [ "$DRY_RUN" = 1 ]; then
   echo "=== DRY RUN ==="
   echo "Nightly: $(cat "$SCRIPT_DIR/version.txt") | BENCH=$BENCH | STAGING_GUARD=${VICTORY_STAGING_GUARD:-0} | GPU_DETILE=${VICTORY_GPU_DETILE:-0}"
+  echo "Pacing:            TITLE_FPS=${VICTORY_TITLE_FPS:-default} | INTERVAL_MS=${VICTORY_FRAME_INTERVAL_MS:-default} | SPLIT=${VICTORY_PRESENT_GATE:-0} | WINE_RESERVE=${VICTORY_WINE_RESERVED_PAGES:-0}"
   echo "Action / Profile:  $ACTION | $PRESET (console=$CONSOLE_MODE, gamescope=$USE_GAMESCOPE, gamemode=$USE_GAMEMODE, mangohud=$USE_MANGOHUD)"
   echo "GPU / BAR1:        $GPU_DESC -> $GPU_PROFILE (VRAM=${DETECTED_VRAM_MB} MiB, BAR1=${DETECTED_BAR1_MB:-0} MiB)"
   echo "CPU:               ${PHYS_CORES} physical cores | topology=${WINE_CPU_TOPOLOGY:-auto} | PIPE_WORKERS=$VICTORY_PIPELINE_WORKERS | LAND_THREADS=$VICTORY_LAND_THREADS"

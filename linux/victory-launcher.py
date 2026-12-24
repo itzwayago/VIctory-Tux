@@ -59,7 +59,9 @@ class LauncherConfig:
     console_open: bool = False
     proton_dir: str = ""
     gpu_profile: str = "auto"
-    fps60: bool = False
+    fps_cap: str = "auto"
+    split_pacing: bool = False
+    wine_reserved_pages: bool = False
     gamemode: bool = True
     scale_mode: str = "auto"
     extra_args: str = ""
@@ -139,6 +141,8 @@ def load_config(runtime_hint: Path) -> LauncherConfig:
                     cfg.game_dir = str(default_game_dir())
                 if cfg.profile not in {p[0] for p in PROFILES}:
                     cfg.profile = "balanced"
+                if "fps_cap" not in raw and raw.get("fps60") is True:
+                    cfg.fps_cap = "60"
                 if cfg.fg_type == "fsr3":
                     cfg.fg_type = "fsr"
                 for field, options in {
@@ -146,6 +150,7 @@ def load_config(runtime_hint: Path) -> LauncherConfig:
                     "fg_type": ("dlss", "fsr", "auto"),
                     "upscaler": ("fsr", "pc-fsr", "dlss", "off", "auto"),
                     "gpu_profile": ("amd", "generic", "auto", "nvidia-8gb", "nvidia-12gb", "nvidia-16gb"),
+                    "fps_cap": ("auto", "off", "30", "40", "45", "50", "60", "72", "90", "120"),
                     "scale_mode": ("auto", "quality", "balanced", "performance", "ultraperformance"),
                 }.items():
                     if getattr(cfg, field) not in options:
@@ -175,39 +180,10 @@ def save_config(cfg: LauncherConfig, settings_root: Optional[Path] = None) -> bo
 
 
 def find_proton_info() -> Tuple[Optional[str], Optional[str]]:
-    """Return (display_name, root_dir) preferring Proton-CachyOS / GE-Proton, then Steam Proton."""
-    roots = [
-        Path.home() / ".local/share/Steam/compatibilitytools.d",
-        Path.home() / ".steam/root/compatibilitytools.d",
-        Path("/usr/share/steam/compatibilitytools.d"),
-        Path.home() / ".local/share/Steam/steamapps/common",
-        Path.home() / ".steam/steam/steamapps/common",
-        Path.home() / ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common",
-    ]
-    preferred = ["Proton - Experimental", "Proton Hotfix", "Proton 10.0", "Proton 9.0"]
-    explicit = os.environ.get("VICTORY_PROTON_DIR")
-    if explicit and explicit not in ("auto", "nightly", "v3", "v4", "v4-llvm"):
-        path = Path(explicit).expanduser()
-        if any((path / f / "wine").is_file() for f in ("files/bin", "bin")):
-            return path.name, str(path)
-        return None, None
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for pat in ("proton-cachyos*", "GE-Proton*"):
-            for child in sorted(root.glob(pat)):
-                if (child / "files/bin/wine").is_file() or (child / "bin/wine").is_file():
-                    return child.name, str(child)
-        for name in preferred:
-            child = root / name
-            if (child / "files/bin/wine").is_file() or (child / "bin/wine").is_file():
-                return name, str(child)
-        for child in sorted(root.iterdir()):
-            if child.is_dir() and ("Proton" in child.name) and (
-                (child / "files/bin/wine").is_file() or (child / "bin/wine").is_file()
-            ):
-                return child.name, str(child)
-    return None, None
+    from proton_runner import discover
+    root = discover(Path(os.environ.get("VICTORY_BASE_DIR") or REPO_ROOT),
+                    os.environ.get("VICTORY_PROTON_DIR") or "auto")
+    return (root.name, str(root)) if root else (None, None)
 
 
 def find_proton() -> Optional[str]:
@@ -280,15 +256,20 @@ def inspect_runtime(runtime_dir: Path, game_dir: Path) -> Dict[str, Tuple[bool, 
     has_fsr = (bin_dir / "ffx/amd_fidelityfx_framegeneration_dx12.dll").is_file()
     has_dlss = (bin_dir / "dlss/nvngx_dlss.dll").is_file()
     has_d3d = (bin_dir / "d3dcompiler_47.dll").is_file() or (pfx_sys32 / "d3dcompiler_47.dll").is_file()
-    has_proton = find_proton() is not None
+    runner, runner_path = find_proton_info()
     return {
         "victory.exe": (has_exe, str(bin_dir / "victory.exe")),
         "Game EXE": (has_game, str(game_dir / "game_scarlett_master.exe")),
         "FSR 3.1 FG": (has_fsr, str(bin_dir / "ffx")),
         "DLSS DLLs": (has_dlss, str(bin_dir / "dlss")),
         "d3dcompiler_47": (has_d3d, "bin/ or pfx/system32"),
-        "Proton": (has_proton, find_proton() or "Steam Proton"),
+        "Proton": (runner is not None, runner_path or "Steam Proton"),
     }
+
+
+def split_available(cfg: LauncherConfig) -> bool:
+    generated = cfg.frame_gen == "on" or (cfg.frame_gen == "auto" and cfg.profile == "framegen")
+    return cfg.profile != "safe" and cfg.fps_cap not in ("auto", "off") and not generated
 
 
 def build_play_args(cfg: LauncherConfig, *, dry_run: bool = False, preload: bool = False) -> List[str]:
@@ -309,8 +290,13 @@ def build_play_args(cfg: LauncherConfig, *, dry_run: bool = False, preload: bool
             args.append("--pc-fsr")
     if cfg.gpu_profile != "auto":
         args.append(f"--gpu={cfg.gpu_profile}")
-    if cfg.fps60:
-        args.append("--fps60")
+    if cfg.profile != "safe":
+        if cfg.fps_cap != "auto":
+            args.append(f"--fps={cfg.fps_cap}")
+        if split_available(cfg) and cfg.split_pacing:
+            args.append("--split-pacing")
+        if cfg.wine_reserved_pages:
+            args.append("--wine-reserved-pages")
     if not cfg.gamemode:
         args.append("--no-gamemode")
     if cfg.frame_gen == "on":

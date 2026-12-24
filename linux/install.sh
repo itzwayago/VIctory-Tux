@@ -134,37 +134,7 @@ EOF
 }
 
 find_proton() {
-  local roots=(
-    "$HOME/.steam/steam/steamapps/common"
-    "$HOME/.local/share/Steam/steamapps/common"
-    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common"
-    "$HOME/.steam/root/compatibilitytools.d"
-    "$HOME/.local/share/Steam/compatibilitytools.d"
-    "/usr/share/steam/compatibilitytools.d"
-  )
-  local candidates=(
-    "Proton - Experimental"
-    "Proton Hotfix"
-    "Proton 10.0"
-    "Proton 9.0"
-  )
-  for root in "${roots[@]}"; do
-    [ -d "$root" ] || continue
-    for name in "${candidates[@]}"; do
-      if [ -x "$root/$name/proton" ]; then
-        echo "$root/$name"
-        return 0
-      fi
-    done
-    local ge
-    for ge in "$root"/GE-Proton* "$root"/Proton*; do
-      if [ -x "$ge/proton" ]; then
-        echo "$ge"
-        return 0
-      fi
-    done
-  done
-  return 1
+  python3 -B "$SCRIPT_DIR/proton_runner.py" "$REPO_ROOT" "${VICTORY_PROTON_DIR:-auto}"
 }
 
 echo "VIctory-Tux Linux Installer"
@@ -232,7 +202,7 @@ if PROTON_FOUND="$(find_proton)"; then
   echo "  ok Proton: $PROTON_FOUND"
 else
   echo "  warn: No Steam Proton / GE-Proton found in standard directories."
-  echo "        Install Proton Experimental via Steam, or set PROTON_PATH when launching."
+  echo "        Install Proton Experimental via Steam, or set VICTORY_PROTON_DIR when launching."
 fi
 
 D3D_FOUND=""

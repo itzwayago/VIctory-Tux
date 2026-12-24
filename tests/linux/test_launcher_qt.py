@@ -95,6 +95,27 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(w.stop.isEnabled())
         self.assertEqual(w.current, "console")
 
+    def test_compare_two_full_captures_in_the_launcher(self):
+        w = self.win
+        w.goto("benchmarks")
+        current = self.root / "test.csv"
+        current.write_text("frame,elapsed_ms,frame_ms,draws\n" +
+                           "".join(f"{i},{i * 20},20,100\n" for i in range(1, 6001)))
+        other = self.root / "baseline.us"
+        other.write_text("# secret label\n" + "25000\n" * 4800)
+        self.assertFalse(w.compare.isEnabled())
+        with patch.object(QtWidgets.QFileDialog, "getOpenFileName", side_effect=[(str(current), ""), (str(other), "")]):
+            w.report()
+            self.wait_for_job()
+            self.assertTrue(w.compare.isEnabled())
+            w.compare.click()
+            self.wait_for_job()
+        self.assertIn("FPS +25.0%", w.duration.text())
+        self.assertIn("P99 -20.0%", w.duration.text())
+        self.assertEqual(json.loads(w.report_text)["baseline"]["format"], "larp-us")
+        self.assertNotIn("secret", w.report_text)
+        self.assertNotIn(str(self.root), w.report_text)
+
     def test_missing_command_does_not_lock_ui(self):
         w = self.win
         w.start([str(self.root / "missing-command")])
@@ -108,9 +129,23 @@ class LauncherTests(unittest.TestCase):
         w.commit_paths()
         self.assertEqual(ui.build_launch_env(w.cfg)["VICTORY_PROTON_DIR"], str(self.root / "custom Proton"))
         w.controls["gpu_profile"][0].setCurrentIndex(1)
-        w.controls["fps60"][0].click()
+        cap = w.controls["fps_cap"][0]
+        split = w.controls["split_pacing"][0]
+        self.assertFalse(split.isEnabled())
+        cap.setCurrentIndex(cap.findData("60"))
+        split.click()
+        self.assertIn("--split-pacing", w.preview.text())
+        fg = w.controls["frame_gen"][0]
+        fg.setCurrentIndex(fg.findData("on"))
+        self.assertFalse(split.isEnabled())
+        self.assertNotIn("--split-pacing", w.preview.text())
+        fg.setCurrentIndex(fg.findData("off"))
+        self.assertTrue(split.isChecked())
+        cap.setCurrentIndex(cap.findData("off"))
+        self.assertFalse(split.isEnabled())
+        cap.setCurrentIndex(cap.findData("60"))
         w.controls["gamemode"][0].click()
-        self.assertTrue({"--fps60", "--no-gamemode", "--gpu=amd"}.issubset(ui.build_play_args(w.cfg)))
+        self.assertTrue({"--fps=60", "--no-gamemode", "--gpu=amd"}.issubset(ui.build_play_args(w.cfg)))
 
     def test_old_profile_does_not_mix_with_explicit_runtime(self):
         cfg = self.root / "launcher-ui.json"

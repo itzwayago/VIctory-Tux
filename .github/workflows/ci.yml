@@ -82,7 +82,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test memory, scheduling, textures and frame capture
         run: |
-          cargo test --locked -p victory-gpu --lib -- gpudetile:: upload:: cores:: memguard:: residency:: host::frame_log:: streamline::fsr:: pool::tests:: catchup staging_budget
+          cargo test --locked -p victory-gpu -p victory-hle --lib -- frame:: queue::tests:: wine_reserved_pages physical_pages_map_alias_and_unmap pages_mapped_again_hold_what_they_held page_windows_cover_one_run_in_place file_backed_pages_alias_data gpudetile:: upload:: cores:: memguard:: residency:: host::frame_log:: streamline::fsr:: pool::tests:: catchup staging_budget
       - name: Build the Proton executable and check its version
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3
