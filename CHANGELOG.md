@@ -2,6 +2,19 @@
 
 All notable changes to **VIctory-Tux** are documented in this file.
 
+## [v0.9.0-nightly.20261225] - 2026-12-25
+
+Linux gameplay is unverified. Please [report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) with hardware, driver, settings and a repeatable scene.
+
+- Adapted Darner fixes for worker scheduling, upload allocation retries, memory accounting and FidelityFX provider fallback.
+- Added a VRAM guard for texture upload bursts and optional GPU detiling with 8×8 groups.
+- Fixed Radeon memory detection with an explicit profile. Unknown GPUs use neutral driver settings.
+- Added frame capture, percentile reports and local A/B comparisons. No automatic uploads.
+- Nightly installs check the executable digest. The launcher backs up saves before rotating completed snapshots and preserves old backups.
+- Added Linux profile and installer checks plus a Windows GPU component test job.
+
+See [engineering notes](docs/NIGHTLY.md) for test conditions, source attribution and rollback switches.
+
 ## [v0.8.0] - 2026-11-30
 
 ### Highlights

@@ -62,7 +62,7 @@ fi
 if [ "$TOOLCHAIN" = "xwin" ]; then
   TARGET="x86_64-pc-windows-msvc"
   rustup target add "$TARGET" >/dev/null 2>&1 || true
-  cargo xwin build "${CARGO_ARGS[@]}" -p victory --target "$TARGET"
+  cargo xwin build --locked "${CARGO_ARGS[@]}" -p victory --target "$TARGET"
 else
   TARGET="x86_64-pc-windows-gnu"
   rustup target add "$TARGET" >/dev/null 2>&1 || true
@@ -70,11 +70,11 @@ else
     echo "Error: neither cargo-xwin nor x86_64-w64-mingw32-gcc found." >&2
     exit 1
   }
-  cargo build "${CARGO_ARGS[@]}" -p victory --target "$TARGET" \
+  cargo build --locked "${CARGO_ARGS[@]}" -p victory --target "$TARGET" \
     --config "target.$TARGET.linker=\"x86_64-w64-mingw32-gcc\""
 fi
 
-BUILT="target/$TARGET/$OUT_SUBDIR/victory.exe"
+BUILT="${CARGO_TARGET_DIR:-target}/$TARGET/$OUT_SUBDIR/victory.exe"
 echo "built: $BUILT"
 
 if [ -n "$DEST_DIR" ]; then

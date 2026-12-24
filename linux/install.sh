@@ -11,7 +11,7 @@
 # Options:
 #   --runtime=PATH        Runtime directory (default: <repo>/runtime or $VICTORY_RUNTIME_DIR)
 #   --repo-dir=PATH       Target clone directory when run via curl | bash (~/.local/share/victory-tux)
-#   --tag=latest|vX.Y.Z   Release tag to download victory.exe from (default: latest)
+#   --tag=latest|vX.Y.Z   Release tag (defaults to linux/version.txt)
 #   --upscalers=MODE      Upscaler SDKs to fetch: all, fsr, dlss (default: all)
 #   --skip-upscalers      Skip fetching FSR/DLSS SDK DLLs
 #   --skip-exe            Keep existing victory.exe instead of downloading a release binary
@@ -26,7 +26,7 @@ set -euo pipefail
 REPO_URL="https://github.com/itzwayago/VIctory-Tux"
 INSTALL_REPO_DIR="${VICTORY_INSTALL_DIR:-$HOME/.local/share/victory-tux}"
 RUNTIME_DIR="${VICTORY_RUNTIME_DIR:-}"
-RELEASE_TAG="latest"
+RELEASE_TAG=""
 UPSCALER_MODE="all"
 SKIP_UPSCALERS=0
 SKIP_EXE=0
@@ -72,15 +72,24 @@ if [ -z "$SCRIPT_DIR" ] || [ ! -f "$SCRIPT_DIR/play.sh" ] || [ ! -f "$SCRIPT_DIR
     echo "DRY_RUN: would clone $REPO_URL.git into $INSTALL_REPO_DIR and run linux/install.sh"
     exit 0
   fi
-  if [ -d "$INSTALL_REPO_DIR/.git" ]; then
+  if [ -e "$INSTALL_REPO_DIR/.git" ]; then
     echo "  ok (existing clone) $INSTALL_REPO_DIR"
   else
     mkdir -p "$(dirname -- "$INSTALL_REPO_DIR")"
-    git clone --depth 1 "$REPO_URL.git" "$INSTALL_REPO_DIR"
+    if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != latest ]]; then
+      git clone --depth 1 --branch "$RELEASE_TAG" "$REPO_URL.git" "$INSTALL_REPO_DIR"
+    else
+      git clone --depth 1 "$REPO_URL.git" "$INSTALL_REPO_DIR"
+    fi
   fi
   exec "$INSTALL_REPO_DIR/linux/install.sh" "$@"
 fi
 
+RELEASE_TAG="${RELEASE_TAG:-$(cat "$SCRIPT_DIR/version.txt")}"
+if [[ ! "$RELEASE_TAG" =~ ^(latest|v[0-9][0-9A-Za-z.-]*)$ ]]; then
+  echo "Invalid release tag." >&2
+  exit 2
+fi
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 WORKSPACE_ROOT="$(cd -- "$REPO_ROOT/.." && pwd -P)"
 
@@ -173,6 +182,7 @@ if [ "$DESKTOP_ONLY" = "1" ]; then
   exit 0
 fi
 
+command -v python3 >/dev/null || { echo "The launcher and save backups require Python 3." >&2; exit 1; }
 mkdir -p "$RUNTIME_DIR/bin" "$RUNTIME_DIR/pfx" "$RUNTIME_DIR/data" "$RUNTIME_DIR/logs" "$RUNTIME_DIR/cache"
 
 if [ "$SKIP_EXE" = "0" ]; then
@@ -194,8 +204,17 @@ if [ "$SKIP_EXE" = "0" ]; then
     echo "Error: downloaded file is not a valid Windows PE executable." >&2
     exit 1
   fi
+  if [[ "$RELEASE_TAG" == *-nightly.* ]]; then
+    trap 'rm -f -- "$TMP_EXE" "$TMP_EXE.sha256"' EXIT
+    curl -fsSL --proto '=https' --proto-redir '=https' "$EXE_URL.sha256" -o "$TMP_EXE.sha256"
+    read -r expected name < "$TMP_EXE.sha256"
+    if [[ "$name" != victory.exe || ! "$expected" =~ ^[0-9a-f]{64}$ || "$(sha256sum < "$TMP_EXE" | cut -d' ' -f1)" != "$expected" ]]; then
+      echo "SHA-256 mismatch. The installed version is unchanged." >&2
+      exit 1
+    fi
+  fi
+  chmod +x "$TMP_EXE"
   mv -f "$TMP_EXE" "$RUNTIME_DIR/bin/victory.exe"
-  chmod +x "$RUNTIME_DIR/bin/victory.exe"
   echo "  ok victory.exe -> $RUNTIME_DIR/bin/victory.exe"
 else
   echo "==> Skipping victory.exe download (--skip-exe)"
@@ -240,7 +259,7 @@ else
 fi
 
 echo "==> Checking host tools"
-for tool in python3 gamescope mangohud vulkaninfo nvidia-smi; do
+for tool in gamescope mangohud vulkaninfo nvidia-smi; do
   if command -v "$tool" >/dev/null 2>&1; then
     echo "  ok $tool"
   else
@@ -265,4 +284,4 @@ fi
 echo ""
 echo "Done! Next steps:"
 echo "  1) Launch GUI:  $SCRIPT_DIR/launcher.sh"
-echo "  2) Or CLI run:  VICTORY_GAME_DIR=/path/to/game VICTORY_RUNTIME_DIR=$RUNTIME_DIR $SCRIPT_DIR/play.sh framegen"
+echo "  2) Or CLI run:  VICTORY_GAME_DIR=/path/to/game VICTORY_RUNTIME_DIR=$RUNTIME_DIR $SCRIPT_DIR/play.sh balanced"

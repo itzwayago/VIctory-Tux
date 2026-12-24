@@ -23,52 +23,30 @@ from typing import Dict, List, Optional, Tuple
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path(os.environ.get("VICTORY_REPO_ROOT") or SCRIPT_DIR.parent).resolve()
 INSTALL_SH = SCRIPT_DIR / "install.sh"
+BUILD = (SCRIPT_DIR / "version.txt").read_text(encoding="utf-8").strip()
 FETCH_UPSCALERS_SH = SCRIPT_DIR / "fetch-upscalers.sh"
 BINDINGS_INI = REPO_ROOT / "bindings.ini"
 
 PROFILES: List[Tuple[str, str, str, str]] = [
-    (
-        "framegen",
-        "Frame Gen (8 GB Recommended)",
-        "~2x Smoothness · 720p -> 1080p",
-        "DLSS Quality + FSR 3.1.6 Frame Generation + 8 GB pool budget.",
-    ),
-    (
-        "perf",
-        "Performance",
-        "Max Base FPS · 626p -> 1080p",
-        "DLSS Balanced scaling with aggressive draw-budget headroom.",
-    ),
-    (
-        "balanced",
-        "Balanced",
-        "Sharp Native · 720p -> 1080p",
-        "DLSS Quality without frame generation for lowest input latency.",
-    ),
-    (
-        "1440p",
-        "1440p High-Res",
-        "WQHD Output · Quality Scaling",
-        "Higher render target tuned for 1440p displays and extra VRAM.",
-    ),
-    (
-        "safe",
-        "Safe Diagnostics",
-        "Conservative · Minimal Risk",
-        "Fallback profile with reduced pools and verbose crash diagnostics.",
-    ),
+    ("balanced", "Balanced", "Series S · Quality", "Start here. No frame generation by default."),
+    ("perf", "Performance", "Series S · Balanced", "Reduce render resolution on slower GPUs."),
+    ("framegen", "Frame generation", "FSR 3 or DLSS", "Requires compatible SDKs. Compare base FPS separately."),
+    ("1440p", "1440p", "Series X · 2560×1440", "Higher output resolution and memory use."),
+    ("safe", "Diagnostics", "Conservative settings", "Start here after a crash or a black screen."),
 ]
 
 
 @dataclasses.dataclass
 class LauncherConfig:
-    profile: str = "framegen"
+    profile: str = "balanced"
     game_dir: str = ""
     runtime_dir: str = ""
-    upscaler: str = "dlss"  # auto | dlss | fsr | pc-fsr | off
+    upscaler: str = "auto"  # auto | dlss | fsr | pc-fsr | off
     frame_gen: str = "auto"  # auto | on | off
     fg_type: str = "auto"  # auto | fsr | dlss
-    skip_probes: bool = True
+    skip_probes: bool = False
+    bench: bool = False
+    gpu_detile: bool = False
     sharp_1440p: bool = False
     mnk: bool = True
     lighting: str = "auto"  # auto | on | off
@@ -77,7 +55,7 @@ class LauncherConfig:
     face_fix: bool = False
     mangohud: bool = False
     gamescope: bool = False
-    console_open: bool = True
+    console_open: bool = False
     extra_args: str = ""
 
 
@@ -142,6 +120,8 @@ def load_config(runtime_hint: Path) -> LauncherConfig:
         if path.is_file():
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
                 for f in dataclasses.fields(LauncherConfig):
                     if f.name in raw and isinstance(raw[f.name], type(getattr(cfg, f.name))):
                         setattr(cfg, f.name, raw[f.name])
@@ -235,6 +215,18 @@ def detect_system_info() -> Dict[str, str]:
         except (OSError, subprocess.SubprocessError):
             pass
 
+    if info["gpu"] == "Unknown GPU":
+        sizes = []
+        for vendor in Path("/sys/class/drm").glob("card[0-9]*/device/vendor"):
+            try:
+                if vendor.read_text().strip().lower() == "0x1002":
+                    sizes.append(int(vendor.with_name("mem_info_vram_total").read_text()) // 1048576)
+            except (OSError, ValueError):
+                continue
+        if sizes:
+            info["gpu"] = "AMD Radeon"
+            info["vram"] = f"{max(sizes)} MiB"
+
     try:
         meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")
         m = re.search(r"MemTotal:\s*(\d+)\s*kB", meminfo)
@@ -286,6 +278,10 @@ def build_play_args(cfg: LauncherConfig, *, dry_run: bool = False, preload: bool
     ):
         args.append(f"--fg-type={cfg.fg_type}")
 
+    if cfg.bench and not preload:
+        args.append("--bench")
+    if cfg.gpu_detile and cfg.profile != "safe":
+        args.append("--gpu-detile")
     if cfg.skip_probes:
         args.append("--skip-probes")
     if cfg.sharp_1440p:
@@ -304,7 +300,7 @@ def build_play_args(cfg: LauncherConfig, *, dry_run: bool = False, preload: bool
         args.append("--face-fix")
     if cfg.mangohud:
         args.append("--mangohud")
-    if cfg.gamescope:
+    if cfg.gamescope and not cfg.sharp_1440p:
         args.append("--gamescope")
     if preload:
         args.append("--preload")
@@ -333,6 +329,7 @@ def build_launch_env(cfg: LauncherConfig) -> Dict[str, str]:
 
 
 DARK_QSS = """
+QLabel { color: #cbd5e1; }
 QMainWindow, QWidget#RootWidget {
     background-color: #0d1017;
     color: #e6ecf5;
@@ -535,9 +532,9 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
     class MainWindow(QtWidgets.QMainWindow):
         def __init__(self) -> None:
             super().__init__()
-            self.setWindowTitle("VIctory-Tux Linux Launcher")
-            self.resize(1180, 840)
-            self.setMinimumSize(1020, 720)
+            self.setWindowTitle(f"VIctory-Tux   /   {BUILD}")
+            self.resize(1160, 730)
+            self.setMinimumSize(980, 670)
 
             self.runtime_hint = default_runtime_dir()
             self.cfg = load_config(self.runtime_hint)
@@ -564,7 +561,7 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
             title_lbl = QtWidgets.QLabel("VIctory-Tux")
             title_lbl.setObjectName("TitleLabel")
             sub_lbl = QtWidgets.QLabel(
-                "Linux / Proton runtime launcher, upscaler manager & 8 GB VRAM profiles"
+                f"{BUILD}    •    Linux / Proton    •    Community testing"
             )
             sub_lbl.setObjectName("SubtitleLabel")
             title_row.addWidget(title_lbl)
@@ -604,6 +601,7 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
                 cards_row.addWidget(card, 1)
                 self.profile_cards[key] = card
             pv.addLayout(cards_row)
+            prof_frame.setMaximumHeight(172)
             main_layout.addWidget(prof_frame)
 
             # Middle split: Tuning options (left) + Paths & Quick Actions (right)
@@ -659,9 +657,12 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
             checks_grid = QtWidgets.QGridLayout()
             checks_grid.setHorizontalSpacing(12)
             checks_grid.setVerticalSpacing(6)
-            self.chk_skip_probes = QtWidgets.QCheckBox("Skip Distant Probes (-7 ms GPU)")
+            self.chk_bench = QtWidgets.QCheckBox("Capture frame times (.csv)")
+            self.chk_bench.setToolTip("Saved in runtime/logs. Nothing is uploaded.")
+            self.chk_gpu_detile = QtWidgets.QCheckBox("GPU detiling (experimental)")
+            self.chk_skip_probes = QtWidgets.QCheckBox("Skip distant probes")
             self.chk_mnk = QtWidgets.QCheckBox("Mouse && Keyboard (--mnk)")
-            self.chk_1440p = QtWidgets.QCheckBox("Sharp 1440p Pool (--sharp-1440p)")
+            self.chk_1440p = QtWidgets.QCheckBox("Gamescope FSR sharpening")
             self.chk_rt = QtWidgets.QCheckBox("Raytraced Shadows (--rt)")
             self.chk_sampled = QtWidgets.QCheckBox("Sampled Eviction (--sampled-evict)")
             self.chk_face = QtWidgets.QCheckBox("Face Upload Fix (--face-fix)")
@@ -677,6 +678,8 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
                 self.chk_face,
                 self.chk_mangohud,
                 self.chk_gamescope,
+                self.chk_bench,
+                self.chk_gpu_detile,
             ]
             for idx, chk in enumerate(checks):
                 checks_grid.addWidget(chk, idx // 2, idx % 2)
@@ -731,13 +734,15 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
 
             tools_grid = QtWidgets.QGridLayout()
             tools_grid.setSpacing(8)
-            btn_update = QtWidgets.QPushButton("Update victory.exe")
+            btn_update = QtWidgets.QPushButton("Install nightly EXE")
             btn_sdks = QtWidgets.QPushButton("Fetch FSR / DLSS DLLs")
             btn_preload = QtWidgets.QPushButton("Preload Shaders")
             btn_bindings = QtWidgets.QPushButton("Edit bindings.ini")
             btn_logs = QtWidgets.QPushButton("Open Logs Folder")
             btn_shortcut = QtWidgets.QPushButton("Desktop Shortcut")
 
+            btn_report = QtWidgets.QPushButton("View frame report")
+            btn_report.clicked.connect(self._show_report)
             btn_update.clicked.connect(self._update_exe)
             btn_sdks.clicked.connect(self._fetch_sdks)
             btn_preload.clicked.connect(lambda: self._launch_game(preload=True))
@@ -751,11 +756,12 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
             tools_grid.addWidget(btn_bindings, 1, 0)
             tools_grid.addWidget(btn_logs, 1, 1)
             tools_grid.addWidget(btn_shortcut, 1, 2)
+            tools_grid.addWidget(btn_report, 2, 0, 1, 3)
             ev.addLayout(tools_grid)
             ev.addStretch(1)
             mid_row.addWidget(env_card, 1)
 
-            main_layout.addLayout(mid_row)
+            main_layout.addLayout(mid_row, 1)
 
             # Action bar
             action_card = QtWidgets.QFrame()
@@ -766,7 +772,7 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
 
             self.cmd_preview = QtWidgets.QLineEdit()
             self.cmd_preview.setReadOnly(True)
-            self.cmd_preview.setStyleSheet("font-family: monospace; font-size: 12px; color: #93c5fd;")
+            self.cmd_preview.setStyleSheet("font-family: \"Consolas\", \"DejaVu Sans Mono\", monospace; font-size: 12px; color: #93c5fd;")
             al.addWidget(self.cmd_preview, 1)
 
             self.btn_console = QtWidgets.QPushButton("Hide Log")
@@ -795,7 +801,7 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
             self.console.setStyleSheet(
                 "font-family: 'JetBrains Mono', 'DejaVu Sans Mono', monospace; font-size: 12px;"
             )
-            self.console.setMinimumHeight(170)
+            self.console.setMinimumHeight(98)
             main_layout.addWidget(self.console, 1)
 
             self._apply_config_to_ui()
@@ -816,6 +822,8 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
             self.chk_face.setChecked(self.cfg.face_fix)
             self.chk_mangohud.setChecked(self.cfg.mangohud)
             self.chk_gamescope.setChecked(self.cfg.gamescope)
+            self.chk_bench.setChecked(self.cfg.bench)
+            self.chk_gpu_detile.setChecked(self.cfg.gpu_detile)
             self.extra_edit.setText(self.cfg.extra_args)
             self.game_edit.setText(self.cfg.game_dir)
             self.runtime_edit.setText(self.cfg.runtime_dir)
@@ -840,6 +848,8 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
                 self.chk_face,
                 self.chk_mangohud,
                 self.chk_gamescope,
+                self.chk_bench,
+                self.chk_gpu_detile,
             ):
                 chk.toggled.connect(self._on_ui_changed)
             for edit in (self.extra_edit, self.game_edit, self.runtime_edit):
@@ -858,6 +868,8 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
             self.cfg.face_fix = self.chk_face.isChecked()
             self.cfg.mangohud = self.chk_mangohud.isChecked()
             self.cfg.gamescope = self.chk_gamescope.isChecked()
+            self.cfg.bench = self.chk_bench.isChecked()
+            self.cfg.gpu_detile = self.chk_gpu_detile.isChecked()
             self.cfg.extra_args = self.extra_edit.text()
             self.cfg.game_dir = self.game_edit.text().strip()
             self.cfg.runtime_dir = self.runtime_edit.text().strip()
@@ -865,10 +877,9 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
 
         def _select_profile(self, key: str, save: bool = True) -> None:
             self.cfg.profile = key
+            self.chk_gpu_detile.setEnabled(key != "safe")
             for k, card in self.profile_cards.items():
                 card.set_selected(k == key)
-            if key == "1440p" and save:
-                self.chk_1440p.setChecked(True)
             if save:
                 self._on_ui_changed()
 
@@ -923,6 +934,7 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
             self.proc.setProcessEnvironment(qenv)
             self.proc.readyReadStandardOutput.connect(self._read_proc_output)
             self.proc.finished.connect(self._on_proc_finished)
+            self.proc.errorOccurred.connect(self._on_proc_error)
             self.btn_launch.setEnabled(False)
             self.btn_stop.setEnabled(True)
             self.proc.start(cmd[0], cmd[1:])
@@ -933,6 +945,12 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
             data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", errors="replace")
             for line in data.splitlines():
                 self._append_log(line)
+
+        def _on_proc_error(self, error) -> None:
+            if error == QtCore.QProcess.ProcessError.FailedToStart and self.proc:
+                self._append_log(self.proc.errorString())
+                self.btn_launch.setEnabled(True)
+                self.btn_stop.setEnabled(False)
 
         def _on_proc_finished(self, exit_code: int, _status) -> None:
             self._append_log(f"[launcher] Process exited with code {exit_code}.")
@@ -985,8 +1003,23 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
             self._run_subprocess(["bash", str(FETCH_UPSCALERS_SH), "--all", f"--dest={rt / 'bin'}"])
 
         def _edit_bindings(self) -> None:
-            dlg = BindingsDialog(self, BINDINGS_INI)
+            rt = Path(self.cfg.runtime_dir or default_runtime_dir()).expanduser()
+            target = rt / "bindings.ini"
+            try:
+                rt.mkdir(parents=True, exist_ok=True)
+                if not target.exists():
+                    shutil.copyfile(BINDINGS_INI, target)
+            except OSError as exc:
+                QtWidgets.QMessageBox.warning(self, "bindings.ini", str(exc))
+                return
+            dlg = BindingsDialog(self, target)
             dlg.exec()
+
+        def _show_report(self) -> None:
+            rt = Path(self.cfg.runtime_dir or default_runtime_dir()).expanduser()
+            file, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select a capture", str(rt / "logs"), "Frame times (*.csv)")
+            if file:
+                self._run_subprocess([sys.executable, str(REPO_ROOT / "tools" / "report.py"), file, "--last", "120"])
 
         def _open_logs(self) -> None:
             rt = Path(self.cfg.runtime_dir or default_runtime_dir()).expanduser()
@@ -999,6 +1032,11 @@ def run_pyside_or_pyqt(qt_api: str, screenshot_out: Optional[str]) -> int:
             self._run_subprocess(["bash", str(INSTALL_SH), "--desktop-only", f"--runtime={rt}"])
 
     app = QtWidgets.QApplication(sys.argv[:1])
+    if screenshot_out and sys.platform == "win32" and app.platformName() == "offscreen":
+        fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+        for font in ("segoeui.ttf", "segoeuib.ttf", "consola.ttf"):
+            QtGui.QFontDatabase.addApplicationFont(str(fonts / font))
+        app.setFont(QtGui.QFont("Segoe UI", 10))
     app.setStyleSheet(DARK_QSS)
     win = MainWindow()
     win._append_log("[launcher] Ready. Select a profile and click Launch Game or Dry Run.")
