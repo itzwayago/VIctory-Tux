@@ -2,6 +2,10 @@
 
 **VIctory-Tux** builds upon extensive upstream engineering from the VIctory community, paired with Linux/Proton, `vkd3d-proton`, and 8 GB NVIDIA optimizations.
 
+## December 2026 backports
+
+Thanks to TrustNo1 and the Darner contributors for the scheduling, upload, detiling and FidelityFX fixes. The VIctory-Tux adaptations and tests are based on Darner revision e6245bf5 (GPL-3.0-or-later). VGLALALA and the VODKA RDNA contributors proposed 8×8 compute groups. Their work and Larp More Better informed the streaming changes. See [specific revisions and scope](docs/NIGHTLY.md#source-notes).
+
 ## Upstream Foundation
 
 - **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** *(current base since `v0.6.0`, synced at **`v2026.11.29.05`**, 500+ merged pull requests from 170+ contributors)*:
