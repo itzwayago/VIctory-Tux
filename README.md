@@ -1,20 +1,25 @@
-<div align="center">
-
 # VIctory-Tux
 
-**Linux/Proton & 8 GB NVIDIA Edition of VIctory — One-Command Install, Native GUI Launcher, Dead-RT GPU Bypass, `pool::fits_free()` & FSR 3.1 / DLSS**
+**Linux / Proton compatibility runtime for Xbox Series titles.** Run your own supported game files with Wine, vkd3d-proton and a Vulkan driver.
 
-[![CI](https://github.com/itzwayago/VIctory-Tux/actions/workflows/ci.yml/badge.svg)](https://github.com/itzwayago/VIctory-Tux/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/itzwayago/VIctory-Tux?include_prereleases&color=blue)](https://github.com/itzwayago/VIctory-Tux/releases)
-[![Discussions](https://img.shields.io/github/discussions/itzwayago/VIctory-Tux?color=teal)](https://github.com/itzwayago/VIctory-Tux/discussions)
-[![Stars](https://img.shields.io/github/stars/itzwayago/VIctory-Tux?style=flat)](https://github.com/itzwayago/VIctory-Tux/stargazers)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](LICENSE)
-[![Platform: Linux](https://img.shields.io/badge/Platform-Linux%20Wine%2FProton-orange.svg)](docs/LINUX_GUIDE.md)
-[![Читать на русском](https://img.shields.io/badge/%D0%AF%D0%B7%D1%8B%D0%BA-%D0%A0%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9-red.svg)](README.ru.md)
+[Stable 0.8.0](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.8.0) · [0.9.0 nightly](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.9.0-nightly.20261225) · [Benchmark report](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) · [Report a bug](https://github.com/itzwayago/VIctory-Tux/issues/new?template=bug-report.yml)
 
-[One-Command Install](#one-command-install) · [GUI Launcher](#native-linux-gui-launcher) · [Verified 8 GB Benchmarks](#verified-benchmarks-rtx-2060-super-8-gb-linux) · [Profiles & Flags](#launch-profiles--in-game-controls) · [Linux Guide](docs/LINUX_GUIDE.md) · [Changelog](CHANGELOG.md) · [Credits](CREDITS.md)
+## Help test 0.9.0 on Linux
 
-</div>
+I no longer have the Fedora and RTX 2060 SUPER setup I used for the November releases. The new build has component tests, but I haven't tested gameplay under Proton. I'd like to hear from Radeon and GeForce users, especially on 8 GB cards.
+
+The nightly changes texture uploads, memory allocation and CPU scheduling. It also adds frame capture and an optional GPU texture conversion path. Try a short drive with frame generation off and tell me if the textures load correctly. A failed launch is useful feedback too.
+
+| Choose a build | What you get |
+| --- | --- |
+| [Stable 0.8.0](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.8.0) | The November release, Linux launcher and original 8 GB profiles. The setup guide below applies to this branch. |
+| [Nightly 0.9.0](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.9.0-nightly.20261225) | A separate portable package with matching scripts, an updated launcher and a local frame report. Use a fresh directory. |
+
+[Testing instructions](https://github.com/itzwayago/VIctory-Tux/blob/nightly/2026-12-25/docs/NIGHTLY.md) · [Linux guide](docs/LINUX_GUIDE.md) · [Stable changelog](CHANGELOG.md) · [Credits](CREDITS.md) · [License](LICENSE) · [Russian guide](README.ru.md)
+
+## Stable 0.8.0 setup and November results
+
+The measurements below are from the previous test machine. They do not predict nightly performance.
 
 > **Legal Notice:** **This repository contains no title files, copyrighted assets, executable title data, or decryption keys.** You must supply your own legitimately obtained title files. See [docs/asset-policy.md](docs/asset-policy.md) before opening pull requests. This project is not affiliated with or endorsed by Microsoft or any publisher.
 
