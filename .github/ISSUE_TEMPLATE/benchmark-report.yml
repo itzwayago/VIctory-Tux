@@ -13,7 +13,7 @@ body:
     id: build
     attributes:
       label: VIctory-Tux version or commit
-      placeholder: v0.9.0-nightly.20261225.4
+      placeholder: v0.10.0-nightly.20261225.5
     validations:
       required: true
   - type: textarea

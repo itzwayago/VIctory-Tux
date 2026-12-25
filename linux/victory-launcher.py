@@ -40,6 +40,9 @@ PROFILES: List[Tuple[str, str, str, str]] = [
 @dataclasses.dataclass
 class LauncherConfig:
     profile: str = "balanced"
+    engine: str = "tux"  # tux | classic
+    ray_tracing: bool = True  # Tux engine
+    simple_loops: bool = False  # Tux engine
     game_dir: str = ""
     runtime_dir: str = ""
     upscaler: str = "auto"  # auto | dlss | fsr | pc-fsr | off
@@ -147,6 +150,8 @@ def load_config(runtime_hint: Path) -> LauncherConfig:
                     cfg.fps_cap = "60"
                 if cfg.fg_type == "fsr3":
                     cfg.fg_type = "fsr"
+                if cfg.engine not in ("tux", "classic"):
+                    cfg.engine = "tux"
                 for field, options in {
                     "frame_gen": ("on", "off", "auto"), "lighting": ("on", "off", "auto"),
                     "fg_type": ("dlss", "fsr", "auto"),
@@ -250,17 +255,21 @@ def detect_system_info() -> Dict[str, str]:
     return info
 
 
-def inspect_runtime(runtime_dir: Path, game_dir: Path) -> Dict[str, Tuple[bool, str]]:
+def engine_exe(cfg: LauncherConfig) -> str:
+    return "victory.exe" if cfg.engine == "classic" else "victory-tux.exe"
+
+
+def inspect_runtime(runtime_dir: Path, game_dir: Path, exe: str = "victory-tux.exe") -> Dict[str, Tuple[bool, str]]:
     bin_dir = runtime_dir / "bin"
     pfx_sys32 = runtime_dir / "pfx/drive_c/windows/system32"
-    has_exe = (bin_dir / "victory.exe").is_file()
+    has_exe = (bin_dir / exe).is_file()
     has_game = (game_dir / "game_scarlett_master.exe").is_file()
     has_fsr = (bin_dir / "ffx/amd_fidelityfx_framegeneration_dx12.dll").is_file()
     has_dlss = (bin_dir / "dlss/nvngx_dlss.dll").is_file()
     has_d3d = (bin_dir / "d3dcompiler_47.dll").is_file() or (pfx_sys32 / "d3dcompiler_47.dll").is_file()
     runner, runner_path = find_proton_info()
     return {
-        "victory.exe": (has_exe, str(bin_dir / "victory.exe")),
+        "Runtime": (has_exe, str(bin_dir / exe)),
         "Game EXE": (has_game, str(game_dir / "game_scarlett_master.exe")),
         "FSR 3.1 FG": (has_fsr, str(bin_dir / "ffx")),
         "DLSS DLLs": (has_dlss, str(bin_dir / "dlss")),
@@ -271,24 +280,25 @@ def inspect_runtime(runtime_dir: Path, game_dir: Path) -> Dict[str, Tuple[bool, 
 
 def split_available(cfg: LauncherConfig) -> bool:
     generated = cfg.frame_gen == "on" or (cfg.frame_gen == "auto" and cfg.profile == "framegen")
-    return cfg.profile != "safe" and cfg.fps_cap not in ("auto", "off") and not generated
+    return cfg.engine == "classic" and cfg.profile != "safe" and cfg.fps_cap not in ("auto", "off") and not generated
 
 
 def build_play_args(cfg: LauncherConfig, *, dry_run: bool = False, preload: bool = False) -> List[str]:
     args: List[str] = [cfg.profile]
+    classic = cfg.engine == "classic"
     if cfg.upscaler == "dlss":
         args.append("--dlss")
     elif cfg.upscaler == "fsr":
         args.append("--fsr")
     elif cfg.upscaler == "pc-fsr":
-        args.append("--pc-fsr")
+        args.append("--pc-fsr" if classic else "--fsr")
     elif cfg.upscaler == "off":
         args.append("--no-dlss")
 
     if cfg.upscaler in ("dlss", "fsr", "pc-fsr") and cfg.scale_mode != "auto":
         flag = "--dlss" if cfg.upscaler == "dlss" else "--fsr"
         args[1:2] = [f"{flag}={cfg.scale_mode}"]
-        if cfg.upscaler == "pc-fsr":
+        if cfg.upscaler == "pc-fsr" and classic:
             args.append("--pc-fsr")
     if cfg.gpu_profile != "auto":
         args.append(f"--gpu={cfg.gpu_profile}")
@@ -297,11 +307,11 @@ def build_play_args(cfg: LauncherConfig, *, dry_run: bool = False, preload: bool
             args.append(f"--fps={cfg.fps_cap}")
         if split_available(cfg) and cfg.split_pacing:
             args.append("--split-pacing")
-        if cfg.wine_reserved_pages:
+        if classic and cfg.wine_reserved_pages:
             args.append("--wine-reserved-pages")
-        if cfg.previous_shaders:
+        if classic and cfg.previous_shaders:
             args.append("--previous-shaders")
-        if cfg.keep_targets:
+        if classic and cfg.keep_targets:
             args.append("--keep-targets")
     if not cfg.gamemode:
         args.append("--no-gamemode")
@@ -316,23 +326,30 @@ def build_play_args(cfg: LauncherConfig, *, dry_run: bool = False, preload: bool
 
     if cfg.bench and not preload:
         args.append("--bench")
-    if cfg.gpu_detile and cfg.profile != "safe":
+    if classic:
+        args.append("--engine=classic")
+    else:
+        if not cfg.ray_tracing:
+            args.append("--no-rt")
+        if cfg.simple_loops:
+            args.append("--simple-loops")
+    if classic and cfg.gpu_detile and cfg.profile != "safe":
         args.append("--gpu-detile")
-    if cfg.skip_probes:
+    if classic and cfg.skip_probes:
         args.append("--skip-probes")
     if cfg.sharp_1440p:
         args.append("--sharp-1440p")
     if cfg.mnk:
         args.append("--mnk")
-    if cfg.lighting == "on":
+    if classic and cfg.lighting == "on":
         args.append("--lit")
-    elif cfg.lighting == "off":
+    elif classic and cfg.lighting == "off":
         args.append("--no-lit")
-    if cfg.rt_shadows:
+    if classic and cfg.rt_shadows:
         args.append("--rt")
-    if cfg.sampled_evict:
+    if classic and cfg.sampled_evict:
         args.append("--sampled-evict")
-    if cfg.face_fix:
+    if classic and cfg.face_fix:
         args.append("--face-fix")
     if cfg.mangohud:
         args.append("--mangohud")

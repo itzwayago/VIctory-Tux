@@ -134,7 +134,7 @@ class Nightly(unittest.TestCase):
 
     def test_legacy_fps_and_profile_guards(self):
         settings = self.root / "launcher-ui.json"
-        settings.write_text('{"fps60":true,"split_pacing":true,"wine_reserved_pages":true}')
+        settings.write_text('{"engine":"classic","fps60":true,"split_pacing":true,"wine_reserved_pages":true}')
         cfg = ui.load_config(self.root)
         self.assertEqual(cfg.fps_cap, "60")
         self.assertTrue({"--fps=60", "--split-pacing", "--wine-reserved-pages"}.issubset(ui.build_play_args(cfg)))
@@ -150,6 +150,7 @@ class Nightly(unittest.TestCase):
     def test_shader_and_memory_switches(self):
         flags = {"--previous-shaders", "--keep-targets"}
         cfg = ui.load_config(self.root)
+        cfg.engine = "classic"
         self.assertFalse(flags.intersection(ui.build_play_args(cfg)))
         cfg.previous_shaders = cfg.keep_targets = True
         self.assertTrue(flags.issubset(ui.build_play_args(cfg)))
@@ -157,7 +158,7 @@ class Nightly(unittest.TestCase):
         self.assertFalse(flags.intersection(ui.build_play_args(cfg)))
 
     def test_old_settings_round_trip(self):
-        (self.root / "launcher-ui.json").write_text('{"profile":"perf","fg_type":"fsr3","bench":"no"}')
+        (self.root / "launcher-ui.json").write_text('{"engine":"classic","profile":"perf","fg_type":"fsr3","bench":"no"}')
         cfg = ui.load_config(self.root)
         self.assertEqual(cfg.fg_type, "fsr")
         self.assertFalse(cfg.bench)
@@ -173,6 +174,21 @@ class Nightly(unittest.TestCase):
     def test_release_identity_and_defaults(self):
         self.assertIn(f'version = "{ui.BUILD[1:]}"', (ROOT / "apps/victory/Cargo.toml").read_text())
         self.assertEqual(ui.build_play_args(ui.LauncherConfig()), ["balanced", "--mnk"])
+        self.assertIn(f'version = "{ui.BUILD[1:]}"', (ROOT / "engine/apps/larp/Cargo.toml").read_text())
+
+    def test_engine_choice(self):
+        cfg = ui.LauncherConfig(previous_shaders=True, gpu_detile=True, rt_shadows=True, lighting="off", face_fix=True,
+                                skip_probes=True, sampled_evict=True, keep_targets=True, wine_reserved_pages=True,
+                                fps_cap="60", split_pacing=True, upscaler="pc-fsr", ray_tracing=False, simple_loops=True)
+        self.assertEqual(ui.build_play_args(cfg), ["balanced", "--fsr", "--fps=60", "--no-rt", "--simple-loops", "--mnk"])
+        self.assertEqual(ui.engine_exe(cfg), "victory-tux.exe")
+        cfg.engine = "classic"
+        args = ui.build_play_args(cfg)
+        self.assertTrue({"--engine=classic", "--pc-fsr", "--rt", "--no-lit", "--split-pacing", "--face-fix"}.issubset(args))
+        self.assertFalse({"--no-rt", "--simple-loops"}.intersection(args))
+        self.assertEqual(ui.engine_exe(cfg), "victory.exe")
+        (self.root / "launcher-ui.json").write_text('{"engine":"other"}')
+        self.assertEqual(ui.load_config(self.root).engine, "tux")
 
     def test_rotate_only_completed_copies(self):
         data = self.root / "data"
@@ -188,6 +204,8 @@ class Nightly(unittest.TestCase):
         self.assertTrue(keep.exists())
         self.assertEqual(len(list(keep.parent.glob("tux-*/test.txt"))), 5)
         self.assertEqual((data / "test.txt").read_text(), "ok")
+        (self.root / "data-tux").mkdir()
+        self.assertEqual(saves.snapshot(self.root, "data-tux").parent, self.root / "saves-backup-tux")
 
 
 if __name__ == "__main__":

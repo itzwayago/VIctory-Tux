@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-command installer for VIctory-Tux on Linux.
-# Downloads the latest victory.exe release binary, fetches official FSR 3.1 /
+# Downloads the release binaries (victory-tux.exe and victory.exe), fetches official FSR 3.1 /
 # DLSS SDK DLLs into <runtime>/bin, verifies Proton & d3dcompiler_47, and
 # registers a desktop application shortcut for the graphical launcher.
 #
@@ -14,10 +14,10 @@
 #   --tag=latest|vX.Y.Z   Release tag (defaults to linux/version.txt)
 #   --upscalers=MODE      Upscaler SDKs to fetch: all, fsr, dlss (default: all)
 #   --skip-upscalers      Skip fetching FSR/DLSS SDK DLLs
-#   --skip-exe            Keep existing victory.exe instead of downloading a release binary
+#   --skip-exe            Keep the installed executables instead of downloading a release
 #   --desktop-only        Only create/refresh ~/.local/share/applications/victory-tux.desktop
 #   --no-desktop          Do not create a .desktop shortcut
-#   --no-winetricks       Do not attempt winetricks d3dcompiler_47 installation
+#   --no-winetricks       Do not fetch d3dcompiler_47 (Windows SDK or winetricks)
 #   --dry-run             Show resolved paths and planned steps without making changes
 #   -h, --help            Show this help
 
@@ -143,7 +143,7 @@ echo "  Runtime: $RUNTIME_DIR"
 echo "  Release: $RELEASE_TAG"
 
 if [ "$DRY_RUN" = "1" ]; then
-  echo "  Steps:   create runtime dirs, download victory.exe (skip=$SKIP_EXE), upscalers=$UPSCALER_MODE (skip=$SKIP_UPSCALERS), desktop (skip=$NO_DESKTOP)"
+  echo "  Steps:   create runtime dirs, download victory-tux.exe and victory.exe (skip=$SKIP_EXE), upscalers=$UPSCALER_MODE (skip=$SKIP_UPSCALERS), desktop (skip=$NO_DESKTOP)"
   exit 0
 fi
 
@@ -157,37 +157,47 @@ mkdir -p "$RUNTIME_DIR/bin" "$RUNTIME_DIR/pfx" "$RUNTIME_DIR/data" "$RUNTIME_DIR
 
 if [ "$SKIP_EXE" = "0" ]; then
   command -v curl >/dev/null 2>&1 || { echo "Error: curl is required." >&2; exit 1; }
-  if [ "$RELEASE_TAG" = "latest" ]; then
-    EXE_URL="$REPO_URL/releases/latest/download/victory.exe"
-  else
-    EXE_URL="$REPO_URL/releases/download/$RELEASE_TAG/victory.exe"
-  fi
-  echo "==> Downloading victory.exe ($RELEASE_TAG)"
-  TMP_EXE="$(mktemp "$RUNTIME_DIR/bin/.victory.exe.XXXXXX")"
-  if ! curl --fail --location --proto '=https' --tlsv1.2 --progress-bar "$EXE_URL" -o "$TMP_EXE"; then
-    rm -f "$TMP_EXE"
-    echo "Error: failed to download $EXE_URL" >&2
-    exit 1
-  fi
-  if [ "$(head -c 2 "$TMP_EXE")" != "MZ" ]; then
-    rm -f "$TMP_EXE"
-    echo "Error: downloaded file is not a valid Windows PE executable." >&2
-    exit 1
-  fi
-  if [[ "$RELEASE_TAG" == *-nightly.* ]]; then
-    trap 'rm -f -- "$TMP_EXE" "$TMP_EXE.sha256"' EXIT
-    curl -fsSL --proto '=https' --proto-redir '=https' "$EXE_URL.sha256" -o "$TMP_EXE.sha256"
-    read -r expected name < "$TMP_EXE.sha256"
-    if [[ "$name" != victory.exe || ! "$expected" =~ ^[0-9a-f]{64}$ || "$(sha256sum < "$TMP_EXE" | cut -d' ' -f1)" != "$expected" ]]; then
-      echo "SHA-256 mismatch. The installed version is unchanged." >&2
+  # Both files are downloaded and checked before either is replaced, so the engines match.
+  STAGE="$(mktemp -d "$RUNTIME_DIR/bin/.download.XXXXXX")"
+  trap 'rm -r -- "$STAGE"' EXIT
+  EXES=(victory-tux.exe victory.exe)
+  for exe in "${EXES[@]}"; do
+    if [ "$RELEASE_TAG" = "latest" ]; then
+      EXE_URL="$REPO_URL/releases/latest/download/$exe"
+    else
+      EXE_URL="$REPO_URL/releases/download/$RELEASE_TAG/$exe"
+    fi
+    echo "==> Downloading $exe ($RELEASE_TAG)"
+    if ! curl --fail --location --proto '=https' --tlsv1.2 --progress-bar "$EXE_URL" -o "$STAGE/$exe"; then
+      if [[ "$exe" == victory-tux.exe && "$RELEASE_TAG" != *-nightly.* ]]; then
+        echo "  note: $RELEASE_TAG has no Tux engine. Start games with --engine=classic."
+        rm -f -- "$STAGE/$exe"
+        continue
+      fi
+      echo "Error: failed to download $EXE_URL" >&2
       exit 1
     fi
-  fi
-  chmod +x "$TMP_EXE"
-  mv -f "$TMP_EXE" "$RUNTIME_DIR/bin/victory.exe"
-  echo "  ok victory.exe -> $RUNTIME_DIR/bin/victory.exe"
+    if [ "$(head -c 2 "$STAGE/$exe")" != "MZ" ]; then
+      echo "Error: $exe is not a valid Windows PE executable." >&2
+      exit 1
+    fi
+    if [[ "$RELEASE_TAG" == *-nightly.* ]]; then
+      curl -fsSL --proto '=https' --proto-redir '=https' "$EXE_URL.sha256" -o "$STAGE/sha256"
+      read -r expected name < "$STAGE/sha256"
+      if [[ "$name" != "$exe" || ! "$expected" =~ ^[0-9a-f]{64}$ || "$(sha256sum < "$STAGE/$exe" | cut -d' ' -f1)" != "$expected" ]]; then
+        echo "SHA-256 mismatch for $exe. The installed version is unchanged." >&2
+        exit 1
+      fi
+    fi
+  done
+  for exe in "${EXES[@]}"; do
+    [ -f "$STAGE/$exe" ] || continue
+    chmod +x "$STAGE/$exe"
+    mv -f "$STAGE/$exe" "$RUNTIME_DIR/bin/$exe"
+    echo "  ok $exe -> $RUNTIME_DIR/bin/$exe"
+  done
 else
-  echo "==> Skipping victory.exe download (--skip-exe)"
+  echo "==> Skipping the executables (--skip-exe)"
 fi
 
 if [ "$SKIP_UPSCALERS" = "0" ]; then
@@ -198,6 +208,10 @@ else
 fi
 
 echo "==> Checking Proton & d3dcompiler_47"
+if [ "$NO_WINETRICKS" = "0" ] && command -v cabextract >/dev/null 2>&1; then
+  "$SCRIPT_DIR/fetch-compiler.sh" "--dest=$RUNTIME_DIR/bin" ||
+    echo "  warn: the shader compiler was not fetched. Run linux/fetch-compiler.sh again later."
+fi
 if PROTON_FOUND="$(find_proton)"; then
   echo "  ok Proton: $PROTON_FOUND"
 else
@@ -224,8 +238,7 @@ elif [ "$NO_WINETRICKS" = "0" ] && command -v winetricks >/dev/null 2>&1 && [ -d
   fi
 else
   echo "  note: d3dcompiler_47.dll not yet present in bin/ or pfx/."
-  echo "        If shader translation asks for it on first launch, run:"
-  echo "        WINEPREFIX=\"$RUNTIME_DIR/pfx\" winetricks -q d3dcompiler_47"
+  echo "        Install cabextract, then run: $SCRIPT_DIR/fetch-compiler.sh --dest=$RUNTIME_DIR/bin"
 fi
 
 echo "==> Checking host tools"

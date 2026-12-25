@@ -39,12 +39,12 @@ victory_cpu_topology "$tmp/cpu" 4
 [[ "$WINE_CPU_TOPOLOGY" == 4:0,2,1,3 ]]
 rt="$tmp/runtime test"
 mkdir -p "$rt/bin" "$tmp/title" "$tmp/proton/bin"
-touch "$rt/bin/victory.exe" "$rt/bin/d3dcompiler_47.dll" "$tmp/title/game_scarlett_master.exe"
+touch "$rt/bin/victory.exe" "$rt/bin/victory-tux.exe" "$rt/bin/d3dcompiler_47.dll" "$tmp/title/game_scarlett_master.exe"
 for f in wine wineserver; do
   printf '#!/bin/sh\nexit 99\n' > "$tmp/proton/bin/$f"
   chmod +x "$tmp/proton/bin/$f"
 done
-args=(--dry-run "--runtime=$rt" "--game-dir=$tmp/title" "--proton=$tmp/proton" --no-gamemode --no-gamescope)
+args=(--engine=classic --dry-run "--runtime=$rt" "--game-dir=$tmp/title" "--proton=$tmp/proton" --no-gamemode --no-gamescope)
 export VICTORY_VRAM_MB=16384
 out="$(bash linux/play.sh balanced --gpu=amd --bench --gpu-detile --mnk "${args[@]}")"
 [[ "$out" == *"BENCH=1 | STAGING_GUARD=1 | GPU_DETILE=1"* && "$out" == *"TARGETS_ROOM=1536"* ]]
@@ -73,12 +73,40 @@ touch "$rt/bin/ffx/amd_fidelityfx_loader_dx12.dll" "$rt/bin/ffx/amd_fidelityfx_f
 out="$(bash linux/play.sh framegen --gpu=amd --fg-type=fsr --fps=40 --split-pacing "${args[@]}")"
 [[ "$out" == *"TITLE_FPS=40 | INTERVAL_MS=25.000 | SPLIT=0"* ]]
 if bash linux/play.sh --fps=59 "${args[@]}" >/dev/null 2>&1; then exit 1; fi
+# The Tux engine: its own names for the same choices, and its own saves and cache.
+tux=(--engine=tux "${args[@]:1}")
+touch "$rt/bin/ffx/amd_fidelityfx_upscaler_dx12.dll"
+out="$(bash linux/play.sh balanced --gpu=amd --bench --mnk "${tux[@]}")"
+[[ "$out" == *"ENGINE=tux | BENCH=1"* && "$out" == *"RESOLUTION=1920x1080 | UPSCALER=fsr | SCALE=quality | FPS=60 | RT=on"* ]]
+[[ "$out" == *"LARP_MNK=1"* && "$out" == *"victory-tux.exe run Z:"* && "$out" == *"--console series-s --execute"* ]]
+[[ "$out" == *'\data-tux'* && "$out" == *'\cache\tux'* && "$out" != *nodxr* && "$out" == *"FG=off"* ]]
+[[ ! -e "$rt/data-tux" && ! -e "$rt/cache" ]]
+out="$(bash linux/play.sh 1440p --gpu=amd --fsr=ultraperformance --fg --fps=72 --no-rt --simple-loops "${tux[@]}")"
+[[ "$out" == *"RESOLUTION=2560x1440 | UPSCALER=fsr | SCALE=ultra performance | FPS=72 | RT=off"* ]]
+[[ "$out" == *"FG=2x | TYPE=fsr"* && "$out" == *"LARP_LOOP_SHAPE=1"* && "$out" == *"--console series-x"* ]]
+out="$(bash linux/play.sh safe --gpu=nvidia-8gb --fg "${tux[@]}")"
+[[ "$out" == *"UPSCALER=off"* && "$out" == *"FG=off"* && "$out" == *"DXVK_ENABLE_NVAPI=1"* ]]
+mkdir -p "$rt/bin/dlss"
+touch "$rt/bin/dlss/"{nvngx_dlss,sl.interposer,sl.dlss_g}.dll
+out="$(bash linux/play.sh framegen --gpu=nvidia-12gb --fg-type=dlss --fg-x=3 "${tux[@]}")"
+[[ "$out" == *"UPSCALER=dlss | SCALE=quality"* && "$out" == *"FG=3x | TYPE=dlss"* ]]
+out="$(LARP_UPSCALER=xess bash linux/play.sh balanced --gpu=amd --preload "${tux[@]}")"
+[[ "$out" == *"UPSCALER=xess"* && "$out" == *"prepare-shaders Z:"*"--prepare-mode full"* ]]
+if bash linux/play.sh --engine=other "${tux[@]:1}" >/dev/null 2>&1; then exit 1; fi
+( source linux/engine.sh
+  RT="$tmp/import" TUX_DATA="$tmp/import/data-tux" TUX_CACHE="$tmp/import/cache/tux"
+  mkdir -p "$RT/data"; echo save > "$RT/data/slot"
+  tux_import_saves >/dev/null
+  echo new > "$TUX_DATA/slot"
+  tux_import_saves >/dev/null
+  [[ "$(cat "$TUX_DATA/slot")" == new && "$(cat "$RT/data/slot")" == save && -d "$TUX_CACHE" ]] )
 cat > "$tmp/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 dest="${!#}"
 if [[ "$*" == *.sha256* ]]; then
-  printf '%s  victory.exe\n' "$(printf '%s' "${EXPECTED:-MZfixture}" | sha256sum | cut -d' ' -f1)" > "$dest"
+  url="${*: -3:1}"; name="${url##*/}"; name="${name%.sha256}"
+  printf '%s  %s\n' "$(printf '%s' "${EXPECTED:-MZfixture}" | sha256sum | cut -d' ' -f1)" "$name" > "$dest"
 else
   printf 'MZfixture' > "$dest"
 fi
@@ -89,5 +117,6 @@ echo old > "$rt/bin/victory.exe"
 if EXPECTED=invalid "${install[@]}" > /dev/null 2>&1; then exit 1; fi
 [[ "$(cat "$rt/bin/victory.exe")" == old ]]
 "${install[@]}" >/dev/null
-[[ "$(cat "$rt/bin/victory.exe")" == MZfixture ]]
+[[ "$(cat "$rt/bin/victory.exe")" == MZfixture && "$(cat "$rt/bin/victory-tux.exe")" == MZfixture ]]
+[[ -z "$(ls -A "$rt/bin" | grep '^\.download')" ]]
 echo 'Profiles, dry run, CPU topology and installer checksum checks passed.'

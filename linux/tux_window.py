@@ -72,6 +72,7 @@ PROFILES = (
 )
 UPSCALERS = (("Automatic", "auto"), ("NVIDIA DLSS", "dlss"), ("AMD FSR", "fsr"),
              ("FidelityFX PC", "pc-fsr"), ("Off", "off"))
+ENGINES = (("Tux engine", "tux"), ("Classic", "classic"))
 AUTO = (("Profile default", "auto"), ("On", "on"), ("Off", "off"))
 
 
@@ -139,8 +140,8 @@ def create_window(m, api, app):
         f.setFixedHeight(1)
         return f
 
-    def panel(parent, title, action=None):
-        if parent.count() > 2:
+    def panel(parent, title, action=None, ruled=False):
+        if ruled or parent.count() > 2:
             parent.addWidget(rule())
         line = layout(padding=(0, 6, 0, 10), gap=24)
         side = layout(vertical=True, padding=(0, 13, 0, 0), gap=8)
@@ -433,6 +434,8 @@ def create_window(m, api, app):
                 self.cfg.gamescope = True
             setattr(self.cfg, field, value)
             self.sync()
+            if field == "engine":
+                self.refresh()
             self.save_timer.start(250)
 
         def sync(self):
@@ -456,6 +459,8 @@ def create_window(m, api, app):
                                 (self.cfg.frame_gen == "auto" and self.cfg.profile == "framegen"))
                     item.setEnabled(not disabled)
                     item.blockSignals(False)
+            self.tux_only.setVisible(self.cfg.engine == "tux")
+            self.classic_only.setVisible(self.cfg.engine == "classic")
             self.preview.setText(shlex.join(["play.sh", *m.build_play_args(self.cfg)]))
             self.preview.setCursorPosition(0)
             selection = next((p[1] for p in PROFILES if p[0] == self.cfg.profile), "Balanced")
@@ -465,7 +470,8 @@ def create_window(m, api, app):
                       for field, choices in (("upscaler", UPSCALERS), ("frame_gen", AUTO))]
             cap = self.cfg.fps_cap
             limit = {"auto": "Profile default", "off": "Uncapped"}.get(cap, cap + " FPS")
-            self.dock_note.setText(f"Upscaler: {chosen[0]}  ·  Frame generation: {chosen[1]}  ·  Frame rate: {limit}")
+            engine = next(t for t, v in ENGINES if v == self.cfg.engine)
+            self.dock_note.setText(f"{engine}  ·  Upscaler: {chosen[0]}  ·  Frame generation: {chosen[1]}  ·  Frame rate: {limit}")
 
         def save(self):
             self.save_timer.stop()
@@ -512,6 +518,7 @@ def create_window(m, api, app):
             self.profile_note = label("", "meta")
             self.heading(area, "Graphics", "Choose how the game renders and presents each frame.", self.profile_note)
             box = panel(area, "Rendering")
+            self.option(box, "engine", "Engine", "Tux runs ray tracing on NVIDIA and AMD. Classic is the runtime of Nightly 04.", "box", ENGINES)
             self.option(box, "upscaler", "Upscaler", "Automatic follows the active hardware profile.", "display", UPSCALERS)
             self.option(box, "scale_mode", "Upscaling quality", "Select an upscaler to override the profile.", "focus", [
                 ("Profile default","auto"), ("Quality","quality"), ("Balanced","balanced"),
@@ -522,8 +529,15 @@ def create_window(m, api, app):
             self.option(box, "fps_cap", "Frame rate target", "Set the same limit for the game and frame clock.", "speed",
                         [("Profile default", "auto"), ("Uncapped", "off")] +
                         [(f"{rate} FPS", str(rate)) for rate in (30, 40, 45, 50, 60, 72, 90, 120)])
-            self.option(box, "split_pacing", "Split frame pacing", "Experimental. Choose a cap and turn off frame generation.", "clock")
-            box = panel(area, "Lighting & textures")
+            self.tux_only = W.QWidget()
+            box = panel(layout(self.tux_only, True), "Tux engine", ruled=True)
+            self.option(box, "ray_tracing", "Ray tracing", "Turn off if the game stops at start. Some interiors may look wrong.", "spark")
+            self.option(box, "simple_loops", "Simpler shader loops", "Try this if the driver hangs or crashes. Builds shaders again.", "cpu")
+            area.addWidget(self.tux_only)
+            self.classic_only = W.QWidget()
+            page, area = area, layout(self.classic_only, True)
+            page.addWidget(self.classic_only)
+            box = panel(area, "Lighting & textures", ruled=True)
             self.option(box, "rt_shadows", "Ray tracing", "Enable the hardware ray tracing path.", "spark")
             self.option(box, "lighting", "Ambient lighting", "Control the ambient fill in shadowed areas.", "layers", AUTO)
             self.option(box, "gpu_detile", "GPU detiling", "Experimental texture conversion. Turn off if surfaces look wrong.", "cpu")
@@ -533,6 +547,7 @@ def create_window(m, api, app):
             self.advanced.setVisible(False)
             area.addWidget(self.advanced)
             box = panel(layout(self.advanced, True), "Experiments and fixes")
+            self.option(box, "split_pacing", "Split frame pacing", "Choose a cap and turn off frame generation.")
             self.option(box, "wine_reserved_pages", "Reserve pages on Wine", "Experimental. Commit memory as views are mapped. Test separately.")
             self.option(box, "previous_shaders", "Previous shader translation", "For comparisons. Builds shaders as Nightly 03 did, in a separate cache.")
             self.option(box, "keep_targets", "Keep render targets in VRAM", "Experimental. Asks the driver to move textures out first when memory runs short.")
@@ -550,7 +565,7 @@ def create_window(m, api, app):
         def page_controls(self, area):
             self.heading(area, "Controls", "Manage keyboard input, overlays and Linux session options.")
             box = panel(area, "Input")
-            self.option(box, "mnk", "Mouse & keyboard", "Use your runtime’s bindings.ini file.", "keyboard")
+            self.option(box, "mnk", "Mouse & keyboard", "Use the key bindings below.", "keyboard")
             row(box, "controls", "Key bindings", "Changes apply to your next launch.", [button("Edit bindings", self.edit_bindings)])
             box = panel(area, "Linux integration")
             self.option(box, "gamemode", "GameMode", "Use gamemoderun when available.", "fast")
@@ -635,7 +650,7 @@ def create_window(m, api, app):
             self.checks = {}
             checks = panel(area, "Installation checks")
             actions = (
-                ("victory.exe","Runtime","Install runtime",self.install),
+                ("Runtime","Runtime","Install runtime",self.install),
                 ("Game EXE","Game files","Browse",lambda: self.browse("game_dir")),
                 ("Proton","Proton / Wine","Browse",lambda: self.browse("proton_dir")),
                 ("d3dcompiler_47","D3D compiler","Details",self.compiler_help),
@@ -682,12 +697,13 @@ def create_window(m, api, app):
             area.addLayout(strip)
 
         def refresh(self):
-            checks = m.inspect_runtime(self.rt(), Path(self.cfg.game_dir or m.default_game_dir()).expanduser())
+            checks = m.inspect_runtime(self.rt(), Path(self.cfg.game_dir or m.default_game_dir()).expanduser(),
+                                       m.engine_exe(self.cfg))
             if self.cfg.proton_dir:
                 path = Path(self.cfg.proton_dir).expanduser()
                 from proton_runner import usable
                 checks["Proton"] = (usable(path), str(path))
-            required = ("victory.exe", "Game EXE", "Proton", "d3dcompiler_47")
+            required = ("Runtime", "Game EXE", "Proton", "d3dcompiler_47")
             missing = []
             for name, (ok, info) in checks.items():
                 status = self.checks[name]
@@ -700,7 +716,7 @@ def create_window(m, api, app):
             self.health.setText("Check setup" if missing else "System ready")
             self.health.setToolTip("Missing " + ", ".join(missing) if missing else "Required files detected")
             self.health.setIcon(G.QIcon(image("warn" if missing else "check", SUN if missing else OK, 17)))
-            names = {"victory.exe": "the runtime", "Game EXE": "your game files", "d3dcompiler_47": "the D3D compiler"}
+            names = {"Runtime": "the runtime", "Game EXE": "your game files", "d3dcompiler_47": "the D3D compiler"}
             self.state.setText("Finish setup to play" if missing else "Ready to play")
             self.state_note.setText("Still needed: " + ", ".join(names.get(n, n) for n in missing) + "." if missing
                                     else "Runtime, Proton and game files found.")
@@ -738,7 +754,7 @@ def create_window(m, api, app):
         def compiler_help(self):
             W.QMessageBox.information(self, "D3D compiler",
                 "The launcher looks for d3dcompiler_47.dll in runtime/bin or the Wine prefix’s system32 folder. "
-                "Use winetricks in this prefix or add your own copy to runtime/bin.")
+                "To fetch the tested version from Microsoft, install cabextract and run linux/fetch-compiler.sh.")
 
         def open_logs(self):
             folder = self.rt() / "logs"
@@ -751,7 +767,13 @@ def create_window(m, api, app):
                 self.alert("Could not open "+str(folder))
 
         def edit_bindings(self):
-            dest = self.rt() / "bindings.ini"
+            tux = self.cfg.engine == "tux"
+            dest = self.rt() / ("bindings-tux.ini" if tux else "bindings.ini")
+            if tux and not dest.exists():
+                W.QMessageBox.information(self, "Key bindings",
+                    "The Tux engine writes its key bindings the first time the game starts. "
+                    "In the game, press F10 and open Key bindings.")
+                return
             dialog = W.QDialog(self)
             dialog.setWindowTitle("Key bindings")
             dialog.resize(640, 520)

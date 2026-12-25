@@ -48,12 +48,21 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(self.win.stack.currentIndex(), i)
                 self.assertTrue(self.win.nav[key].isChecked())
                 self.assertEqual(self.win.stack.currentWidget().horizontalScrollBar().maximum(), 0, key)
+        engine = self.win.controls["engine"][0]
+        engine.setCurrentIndex(engine.findData("classic"))
         self.win.goto("graphics")
         self.win.more.click()
         self.assertTrue(self.win.advanced.isVisible())
 
     def test_controls_and_reload(self):
         w = self.win
+        self.assertTrue(not w.tux_only.isHidden() and w.classic_only.isHidden())
+        w.controls["ray_tracing"][0].click()
+        self.assertIn("--no-rt", w.preview.text())
+        engine = w.controls["engine"][0]
+        engine.setCurrentIndex(engine.findData("classic"))
+        self.assertTrue(w.tux_only.isHidden() and not w.classic_only.isHidden())
+        self.assertNotIn("--no-rt", w.preview.text())
         w.controls["bench"][0].click()
         self.assertTrue(w.controls["bench"][1].isChecked())
         w.controls["gpu_detile"][0].click()
@@ -125,6 +134,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_proton_and_driver_overrides(self):
         w = self.win
+        engine = w.controls["engine"][0]
+        engine.setCurrentIndex(engine.findData("classic"))
         w.paths["proton_dir"].setText(str(self.root / "custom Proton"))
         w.commit_paths()
         self.assertEqual(ui.build_launch_env(w.cfg)["VICTORY_PROTON_DIR"], str(self.root / "custom Proton"))

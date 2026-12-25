@@ -91,3 +91,28 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $tag = (Get-Content linux/version.txt -Raw).Trim().TrimStart('v')
           if ((& .\target\release\victory.exe --version) -ne "victory $tag") { throw "The executable and launcher versions differ" }
+
+  tux-engine:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: Test the translator, file formats and command line
+        run: cargo test --locked -p larp-shader -p larp-formats -p larp-core -p larp
+      - name: Build the Proton executable and check its version
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          CARGO_PROFILE_RELEASE_LTO: "off"
+        run: |
+          cargo build --locked --release -p larp
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tag = (Get-Content ../linux/version.txt -Raw).Trim().TrimStart('v')
+          $version = (& .\target\release\victory-tux.exe --version | Out-String).Trim()
+          if ($version -notlike "*$tag*") { throw "The executable reports '$version', the launcher expects $tag" }
