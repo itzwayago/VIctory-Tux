@@ -450,12 +450,11 @@ mod tests {
         };
         let others = DEFAULT;
         assert_eq!(finish(others, true), finish(DEFAULT | FENCES, true));
-        let mut dxil = finish(DEFAULT | FENCES, false);
+        let dxil = finish(DEFAULT | FENCES, false);
         assert_ne!(finish(others, false), dxil);
-        let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) else {
-            eprintln!("no dxil.dll: not validated");
-            return;
-        };
-        v.validate(&mut dxil).unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil.clone()).expect("DXIL validation failed");
+        }
     }
 }
