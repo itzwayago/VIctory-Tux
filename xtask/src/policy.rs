@@ -14,7 +14,20 @@ use anyhow::{Context, Result, bail};
 // 688 KiB, and `crates/victory-gpu/src/host.rs`, 593 KiB, on 2026-11-29; the first grew from 570 to
 // 688 KiB in four days.)
 const MAX_FILE_SIZE: usize = 1024 * 1024;
+/// The engine keeps its host in one file, as upstream does, so that its fixes still apply.
+const LARGE_SOURCES: &[(&str, usize)] = &[("engine/crates/larp-gpu/src/host.rs", 1536 * 1024)];
 const MAX_ENCODED_RUN: usize = 512;
+
+/// Open source libraries the engine builds, unmodified (licenses beside them). Their C sources
+/// and tables are allowed. Binary content and the signatures below are still refused.
+const VENDORED: &[&str] = &[
+    "engine/third-party/",
+    "engine/crates/larp-gpu/d3d12ma/",
+    "engine/crates/larp-gpu/src/nis/",
+    "engine/crates/larp-opus/src/silk_fir_avx2.h",
+];
+const VENDORED_EXTENSIONS: &[&str] = &["c", "h", "cpp", "mk"];
+const VENDORED_NAMES: &[&str] = &["COPYING", "AUTHORS"];
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
@@ -24,6 +37,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".gitattributes",
     ".editorconfig",
     ".victory-root",
+    ".larp-root",
     "pre-commit",
     "LICENSE",
     "LICENSE-MIT",
@@ -39,6 +53,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     (
         "crates/victory-loader/src/heap_sites/frame_users.rs",
         "generated table of image RVA offsets (no title bytes; see module doc)",
+    ),
+    (
+        "engine/crates/larp-formats/src/bcpack/bcpack-tables.bin",
+        "the same BCPack constant tables, for the Tux engine",
+    ),
+    (
+        "engine/assets/outfit.ttf",
+        "the Outfit typeface for the in-game panels (SIL OFL 1.1, license beside it)",
     ),
 ];
 
@@ -157,7 +179,13 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     // The launcher ships the root bindings.ini as its default key bindings.
+    let vendored = VENDORED.iter().any(|p| path.starts_with(p));
     let allowed = path == "bindings.ini"
+        || (vendored
+            && (VENDORED_NAMES.contains(&name)
+                || ext
+                    .as_deref()
+                    .is_some_and(|e| VENDORED_EXTENSIONS.contains(&e))))
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
@@ -165,9 +193,13 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
-    if content.len() > MAX_FILE_SIZE {
+    let limit = LARGE_SOURCES
+        .iter()
+        .find(|(p, _)| *p == path)
+        .map_or(MAX_FILE_SIZE, |(_, size)| *size);
+    if content.len() > limit {
         problems.push(format!(
-            "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
+            "{} bytes exceeds the {limit}-byte limit",
             content.len()
         ));
     }
@@ -178,6 +210,8 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
+    } else if vendored {
+        // Codec tables are long runs of literals.
     } else if let Some(run) = longest_encoded_run(content)
         && run > MAX_ENCODED_RUN
     {
@@ -273,6 +307,15 @@ mod tests {
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
             "too big"
         );
+    }
+
+    #[test]
+    fn vendored_sources_are_still_checked_for_binaries() {
+        let table = format!("static const int t[] = {{{}}};", "0x1234, ".repeat(400));
+        assert!(check("engine/third-party/opus/silk/tables.c", table.as_bytes()).is_empty());
+        assert!(!check("engine/crates/larp-gpu/src/tables.c", table.as_bytes()).is_empty());
+        assert!(!check("engine/third-party/opus/silk/tables.c", b"MZ\x90\0").is_empty());
+        assert!(!check("engine/third-party/opus/opus.dll", b"text").is_empty());
     }
 
     #[test]
