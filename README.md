@@ -2,40 +2,36 @@
 
 **Xbox Series compatibility runtime for Linux through Wine / Proton and vkd3d-proton.**
 
-[Download the nightly](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.9.0-nightly.20261225.4) · [Stable 0.8.0](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.8.0) · [Report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) · [0.8.0 guide in Russian](README.ru.md)
+[Download the nightly](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.10.0-nightly.20261225.5) · [Stable 0.8.0](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.8.0) · [Report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) · [0.8.0 guide in Russian](README.ru.md)
 
-> **December 25 · 0.9.0 nightly 04**
+> **December 25 · 0.10.0 nightly 05**
 >
-> I no longer have the RTX 2060 SUPER and Fedora setup I used for the November builds. I can build this version and check the components, but I haven't run a game on Linux with it. If you have a Radeon or GeForce card, please try a short run. Reports of black screens or failed launches are just as useful as FPS numbers.
+> This build has a new engine, and I haven't run a game with it yet. I no longer have the RTX 2060 SUPER and Fedora setup from November, so I rely on people with real hardware. A report that says "it doesn't start" is as useful as an FPS number.
 
-![The Nightly 04 launcher with Tux in aviators on the Play page](https://github.com/itzwayago/VIctory-Tux/releases/download/v0.9.0-nightly.20261225.4/VIctory-Tux-04-Play.png)
+### New in Nightly 05
 
-### New in Nightly 04
+Tux has a second engine, from the same family as the fastest Windows runtimes. It covers Radeon and GeForce, runs ray tracing, and supports DLSS, FSR and frame generation. It is on by default.
 
-One screen shadow shader that used to be skipped now translates for both Radeon and GeForce. Radeon cards also get their own clean-up passes, ported from VODKA RDNA, Darner and Larp. The launcher has a new look. The launch button now stays at the bottom of every page, and Tux finally has sunglasses.
+Related runtimes ship replacement shaders taken from the game. Tux doesn't. It finds the ray tracing code on your PC and translates it there.
 
-I checked the generated code and the individual programs. I have not measured frame rates.
+The old runtime is still included. Switch under **Graphics → Engine**, or add `--engine=classic`. Your classic saves are copied once for the new engine and stay where they were.
 
-**The first launch after updating builds the shader cache again.** Let it finish before you judge performance.
+**The first launch builds a new shader cache.** Let it finish before you judge performance.
 
 ### Testers wanted
 
 | Your hardware | What I'd like to know |
 | --- | --- |
-| Radeon RX 6000, 7000 or 9000 | Does it start? Record one run normally and one with **Previous shader translation** turned on. |
-| GeForce RTX 20 to 50 | Does it start, and do shadows look right? The Radeon passes stay off on your card. |
-| Any card with 8 GB or less | Try **Keep render targets in VRAM** on a long drive. Watch for late or blurry textures. |
+| Radeon RX 6000, 7000 or 9000 | Does it start? Record the same route with both engines. |
+| GeForce RTX 20 to 50 | Does it start with ray tracing on? If not, try **Simpler shader loops**. |
+| Any card with 8 GB or less | Take a long drive. Watch for blurry textures and stutter. |
 | Steam Deck, Intel Arc, laptops with two GPUs | A launch report is enough. I have no data for these at all. |
 
-![Graphics options with the switches for shader and memory comparisons](https://github.com/itzwayago/VIctory-Tux/releases/download/v0.9.0-nightly.20261225.4/VIctory-Tux-04-Graphics.png)
+The steps are in the [testing guide](docs/NIGHTLY.md). [Send your result](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml), including when it got worse.
 
-Both switches are under **Graphics → Advanced options**. The steps are in the [testing guide](docs/NIGHTLY.md). [Send your result](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml), including when nothing changed or it got worse.
+Choose a profile in **Play**, adjust rendering in **Graphics** and set up Gamescope, MangoHud or bindings in **Controls**. **System** checks your folders and lets you select a custom Proton installation. Open **Benchmarks** for frame captures and **Console** for the exact command and live output. Use Ctrl+1 through Ctrl+6 to switch pages. The interface requires PySide6 or PyQt6 with QtSvg. Tk remains a basic fallback.
 
-Nightly 03 added frame rate targets, split frame pacing and Wine memory reservation. They are still here and the last two are still off by default.
-
-Choose a profile in **Play**, adjust rendering in **Graphics** and set up Gamescope, MangoHud or bindings in **Controls**. **System** checks your folders and lets you select a custom Proton installation. Open **Benchmarks** for frame captures and **Console** for the exact command and live output. Use Ctrl+1 through Ctrl+6 to switch pages. The new interface requires PySide6 or PyQt6 with QtSvg. Tk remains a basic fallback.
-
-## What to try
+## What to try in the classic engine
 
 | Change | What to look for |
 | --- | --- |
@@ -47,21 +43,21 @@ Choose a profile in **Play**, adjust rendering in **Graphics** and set up Gamesc
 | GPU detiling, opt-in | Compare the same route with and without `--gpu-detile`. Watch for black or corrupted surfaces. |
 | Frame capture | Use `--bench` or **Capture frame times**. Select **Open capture** after quitting. |
 
-This build keeps the VIctory-NVIDIA base and backports selected changes from Darner, VODKA, VODKA RDNA and LarpCity. [Engineering notes](docs/NIGHTLY.md) cover the changes, their sources and the switches to turn them off. The [November benchmarks](https://github.com/itzwayago/VIctory-Tux/tree/v0.8.0#verified-benchmarks-rtx-2060-super-8-gb-linux) belong to 0.8.0.
+The classic engine keeps the VIctory-NVIDIA base with selected changes from Darner, VODKA, VODKA RDNA and LarpCity. The Tux engine is based on Vodka Continued, with ray tracing detection from PengVIn. [Engineering notes](docs/NIGHTLY.md) cover the changes, their sources and the switches to turn them off. The [November benchmarks](https://github.com/itzwayago/VIctory-Tux/tree/v0.8.0#verified-benchmarks-rtx-2060-super-8-gb-linux) belong to 0.8.0.
 
 ## Try it alongside stable
 
-You'll need an x86-64-v3 CPU, Linux, Bash, Python 3.10+, Git, curl, a Vulkan driver, Proton with vkd3d-proton and your own supported game files. The GUI uses PySide6 or PyQt6, with a basic Tk fallback. The installer checks for `d3dcompiler_47.dll` and can use winetricks if installed.
+You'll need an x86-64-v3 CPU, Linux, Bash, Python 3.10+, Git, curl, a Vulkan driver, Proton with vkd3d-proton and your own supported game files. The GUI uses PySide6 or PyQt6, with a basic Tk fallback. Install cabextract too, so that the installer can fetch the tested `d3dcompiler_47.dll` from Microsoft.
 
 ```bash
-git clone --depth 1 --branch v0.9.0-nightly.20261225.4 https://github.com/itzwayago/VIctory-Tux.git tux-nightly
+git clone --depth 1 --branch v0.10.0-nightly.20261225.5 https://github.com/itzwayago/VIctory-Tux.git tux-nightly
 cd tux-nightly
 export VICTORY_RUNTIME_DIR="$PWD/runtime"
 bash linux/install.sh --no-desktop
 bash linux/launcher.sh
 ```
 
-Keep the nightly runtime separate from your stable prefix, cache and saves. The installer checks the nightly executable against its SHA-256 file. If you prefer the portable archive, extract it, enter its directory and use `bash linux/install.sh --skip-exe --no-desktop`. The archive includes the runtime and launch scripts. It contains no game files or GPU SDKs.
+Keep the nightly runtime separate from your stable prefix, cache and saves. The installer checks both nightly executables against their SHA-256 files. If you prefer the portable archive, extract it, enter its directory and use `bash linux/install.sh --skip-exe --no-desktop`. The archive includes the runtime and launch scripts. It contains no game files or GPU SDKs.
 
 **From a terminal**, replace the example folder with your own. The first command checks your setup without starting Wine.
 

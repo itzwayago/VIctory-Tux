@@ -4,6 +4,8 @@
 
 ## December 2026 backports
 
+Nightly 05 adds the Tux engine. It is based on **[Vodka Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued)** by ClemEsBot1 and contributors, which continues SKUZA's VODKA. The detection of ray tracing programs was adapted from **[PengVIn](https://git.gtahub.st/joshdude/PengVIn)** by joshdude and contributors, and the frame time recorder from VGLALALA's VODKA RDNA. Everyone named by those projects is listed in [engine/CREDITS.md](engine/CREDITS.md).
+
 Nightly 04 ports shader work by several people. Shared value placement was written by Neutralepflaume, JonasGMorsch, soothad and conewaffler for Larp and VODKA, and reached Tux by way of VGLALALA's VODKA RDNA. The branch condition clean-up comes from iceboerg00's larp-amd. The lighter group barriers and the wave-wide forms come from trustno1-coder's Darner. See the [source notes](docs/NIGHTLY.md#source-notes).
 
 Nightly 03 adapts the frame limiter from SKUZA and the VODKA 0.9.2 contributors. Thanks to timsan and jfm1894 for the Wine page reservation work in VODKA and LarpCity. The benchmark reader supports the VODKA RDNA pre.4 frame time format. See the [source notes](docs/NIGHTLY.md#source-notes) for the revisions and scope.

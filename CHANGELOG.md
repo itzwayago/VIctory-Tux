@@ -2,6 +2,18 @@
 
 All notable changes to **VIctory-Tux** are documented in this file.
 
+## [v0.10.0-nightly.20261225.5] - 2026-12-25
+
+No game has been run with this build and nothing about its speed has been measured. Please [report a run](docs/NIGHTLY.md#nightly-05-the-tux-engine), including one that fails to start.
+
+- Added the Tux engine, based on Vodka Continued 1.0.2, for GeForce and Radeon. It is the default. The runtime of Nightly 04 stays available with `--engine=classic` or in the launcher under Graphics.
+- Ray tracing works from programs translated on your PC. Tux finds the ray traversal in each program and turns it into a DXIL inline ray query, so no replacement shaders are included.
+- The Tux engine has its own saves, shader cache and key bindings. The first start copies the classic saves and leaves the originals alone.
+- Added `--no-rt`, `--simple-loops` and launcher switches for them.
+- `--bench` records exact frame times in both engines, and reports compare them with each other.
+- Added `linux/fetch-compiler.sh`, which fetches the tested shader compiler from Microsoft and checks it. The installer uses it when cabextract is installed.
+- The installer checks both executables before replacing either.
+
 ## [v0.9.0-nightly.20261225.4] - 2026-12-25
 
 Linux gameplay is unverified. The shader cache is rebuilt once after this update. Please [compare two runs](docs/NIGHTLY.md#compare-the-shaders) on Radeon or GeForce.

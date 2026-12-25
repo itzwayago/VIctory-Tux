@@ -1,4 +1,63 @@
-# 0.9.0 nightly · December 25, 2026
+# 0.10.0 nightly · December 25, 2026
+
+## Nightly 05: the Tux engine
+
+Tux now has two engines. The new one is the default and comes from the LARP and VODKA family, the same family as the fastest Windows runtimes. The runtime of Nightly 04 is still included as the classic engine.
+
+**No game has been run with this build, on Linux or Windows, and I have no FPS numbers for it.** Please [report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml), including one that fails to start.
+
+### What is different
+
+| | Tux engine | Classic |
+| --- | --- | --- |
+| Option | `--engine=tux` (default) | `--engine=classic` |
+| Executable | `victory-tux.exe` | `victory.exe` |
+| Ray tracing | on, for Radeon and GeForce | off unless you pass `--rt` |
+| Upscaling | DLSS on GeForce, FSR on Radeon | DLSS, the game's FSR path or PC FSR |
+| Saves | `runtime/data-tux`, copied from the classic saves once | `runtime/data` |
+| Shader cache | `runtime/cache/tux` | `runtime/cache` |
+| `--fps=off` | 120 FPS, the highest rate in the engine's menu | no cap |
+| Key bindings | `runtime/bindings-tux.ini`, or F10 in the game | `runtime/bindings.ini` |
+
+Progress in one engine does not carry over to the other after the first copy. Both keep their last five save backups.
+
+### Ray tracing without files from the game
+
+The engine family normally ships replacement shaders for the ray tracing programs. Tux ships none, because they derive from the game. It finds the ray traversal loop in each program on your PC and rewrites it as a DXIL inline ray query. The detector was adapted from PengVIn. The translation to DXIL is new in Tux.
+
+### If something goes wrong
+
+Try these one at a time and say in your report which one helped.
+
+1. `--simple-loops` if the driver hangs or crashes while shaders compile.
+2. `--no-rt` if the game stops at the start. Some interiors may turn blue or white, so it is only a test.
+3. `bash linux/fetch-compiler.sh` if the launcher says that the shader compiler is not the tested build.
+4. `safe` turns upscaling and frame generation off and records more about a crash.
+5. `--engine=classic` goes back to the runtime of Nightly 04.
+
+The engine's own log is `runtime/logs/engine-last.log`.
+
+### Compare the engines
+
+```bash
+bash linux/play.sh balanced --no-fg --no-rt --bench --engine=tux
+bash linux/play.sh balanced --no-fg --bench --engine=classic
+python3 tools/report.py tux.us --baseline classic.csv --last 120
+```
+
+The Tux engine writes microseconds per frame to a `.us` file and the classic one writes CSV. The report reads both. Drive the same route from the same point after a warm-up run of each engine. A run with ray tracing is worth sending too, but it cannot be compared with classic, which has it off.
+
+### What was checked
+
+These checks ran on Windows. They cover translation and startup code, not a game.
+
+* All 2,682 compute programs of the tested pack translate and pass DXIL validation, as Radeon (64 lanes) and as GeForce (32 lanes) would get them.
+* A sample of 1,917 graphics programs passes too, in both modes.
+* All 64 programs that trace rays were recognised and rewritten as inline ray queries.
+* The Windows driver of an RX 6800 created pipelines for all 2,682 compute programs in the Radeon form.
+* 4,869 engine tests pass. Another 108 need game files or special hardware and were skipped.
+
+One decal program needed a fix for GeForce. The upstream translator refuses it on 32-lane cards and relies on a replacement shader, which Tux does not ship. I have no NVIDIA card, so GeForce pipelines have not been created by a real driver.
 
 ## Nightly 04: shaders for Radeon and GeForce
 
@@ -75,7 +134,7 @@ Each delta is relative to the baseline. Higher FPS and lower P99 milliseconds ar
 
 ## What changed in the runtime
 
-Tux still runs a Windows executable through Proton. The launcher selects a profile, prepares an isolated Wine prefix and passes settings to the runtime. The Rust host manages the Direct3D queues, memory residency, texture upload and presentation. Replacing it with LARP wholesale would change the configuration, renderer and launcher contracts at once.
+Tux still runs a Windows executable through Proton. The launcher selects a profile, prepares an isolated Wine prefix and passes settings to the runtime. The Rust host manages the Direct3D queues, memory residency, texture upload and presentation. This section describes the classic engine.
 
 * **CPU scheduling.** Shared workers can use efficiency cores. `VICTORY_FAST_CORES=2` restores the previous preference. An explicit `VICTORY_HELPER_PRIORITY` is preserved when a worker wakes up.
 * **Memory.** When a low-address allocation search fails, concurrent callers wait for a single search and back off for one second after it ends. Compiler and residency checks now use the same estimate of available commit. Use `VICTORY_COMMIT_GROWTH=0` for the current limit alone.
@@ -99,7 +158,7 @@ Average FPS is the frame count divided by total frame time. The 1% low is the re
 
 ## Build and checks
 
-Use the toolchain pinned in `rust-toolchain.toml`. On Linux, install cargo-xwin or MinGW-w64 and run `bash linux/build.sh release --dest="$PWD/runtime/bin"`. On Windows with MSVC, set `RUSTFLAGS=-C target-cpu=x86-64-v3` and run `cargo build --release --locked -p victory`. The distributed EXE was built with MSVC. Rust's x86-64-v3 target requires AVX2 and the rest of the v3 instruction set.
+Use the toolchain pinned in `rust-toolchain.toml`. On Linux, install cargo-xwin or MinGW-w64 and run `bash linux/build.sh release --dest="$PWD/runtime/bin"`. With cargo-xwin this builds both engines, with MinGW only the classic one. On Windows with MSVC, set `RUSTFLAGS=-C target-cpu=x86-64-v3` and run `cargo build --release --locked -p victory`. The distributed EXE was built with MSVC. Rust's x86-64-v3 target requires AVX2 and the rest of the v3 instruction set.
 
 ```bash
 cargo xtask policy
@@ -112,6 +171,9 @@ The Windows CI job also checks selected GPU, memory and scheduling tests. Softwa
 
 ## Source notes
 
+* [Vodka Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued) 1.0.2, revision b585238a, ClemEsBot1 and contributors · GPL-3.0-or-later. Base of the Tux engine, without its replacement shaders and launcher. The full list of people is in [engine/CREDITS.md](../engine/CREDITS.md).
+* [PengVIn](https://git.gtahub.st/joshdude/PengVIn) 0.3.2, revision d3d6687, joshdude and contributors · GPL-3.0-or-later. Detection of ray traversal loops.
+* [VODKA RDNA](https://git.gtahub.st/VGLALALA/vodka-rdna) v1.5.0-pre.4 · GPL-3.0-or-later. The frame time recorder in the Tux engine.
 * [VODKA RDNA](https://git.gtahub.st/VGLALALA/vodka-rdna), VGLALALA and contributors · GPL-3.0-or-later. Shared value placement from revision e7a7645, by Neutralepflaume, JonasGMorsch, soothad and conewaffler ([Larp PR 6596](https://github.com/larpcity/larp/pull/6596), SKUZA's VODKA). Branch condition clean-up from revision 6b35050, originally iceboerg00/larp-amd 5414ec2. Tux adds a check that takes a placement back if it keeps more values alive.
 * Darner, trustno1-coder · GPL-3.0-or-later. Lighter group barriers from revision 6a86c2e2 and wave-wide forms after revision c763783c. Tux extends the forms to 32-lane programs, which is what the shadow program needs on GeForce.
 
