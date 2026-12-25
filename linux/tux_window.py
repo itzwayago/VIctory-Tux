@@ -6,56 +6,60 @@ import shutil
 import sys
 from pathlib import Path
 
-from tux_art import coastline, icon_svg
+from tux_art import CREAM, SUN, icon_svg, lettering, poster
 
-MINT = "#70e8c5"
-DIM = "#9ca7b8"
-WHITE = "#f4f6fb"
+DIM = "#a5abb0"
+WHITE = "#f7f3e8"
+OK = "#58d3b4"
+DARK = "#1c1300"
 STYLE = """
-QWidget { color: #eef1f7; font-size: 14px; }
-QWidget#shell, QStackedWidget, QScrollArea, QWidget#page {background:#0e1118; border:0;}
-QFrame#rail {background:#141822; border-right:1px solid #252b36;}
-QFrame#card {background:#191e29; border:1px solid #2a303d; border-radius:14px;}
-QFrame#rule {background:#2b3240;border:none;}
+QWidget { color: #f7f3e8; font-size: 14px; }
+QWidget#shell, QFrame#bar, QFrame#dock {background:#0a0d12; border:0;}
+QStackedWidget, QScrollArea, QWidget#page {background:#12161c; border:0;}
+QWidget#play {background:#0a0d12; border:0;}
+QFrame#glass {background:rgba(10,13,18,205); border:0; border-radius:8px;}
+QFrame#rule {background:#262b32;border:none;}
 QLabel {background:transparent; border:none;}
-QLabel#heading {font-size:27px;font-weight:700;letter-spacing:-.7px;}
-QLabel#section {font-size:17px;font-weight:650;}
-QLabel#micro {color:#8290a4;font-weight:650;font-size:11px;letter-spacing:1.45px;}
-QLabel#meta {color:#a0aabd;font-size:13px;}
-QLabel#setting {font-weight:550;font-size:14px;}
-QLabel#stat {font-size:23px;font-weight:700;}
-QPushButton, QComboBox, QLineEdit, QPlainTextEdit {border:1px solid #333a49;border-radius:8px;
-  padding:8px 12px;color:#e9edf6;background:#212735;selection-color:#0a1c17;selection-background-color:#70e8c5;}
-QLineEdit, QPlainTextEdit {background:#11151e;}
-QPushButton {font-weight:600;font-size:13px;}
-QPushButton:hover, QComboBox:hover {background:#2a3241;border-color:#485567;}
-QPushButton:pressed {background:#354256;}
-QPushButton:focus, QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus {border:1px solid #66dbb9;}
-QPushButton:disabled,QComboBox:disabled {background:#191e28;border-color:#262c39;color:#788194;}
-QPushButton#primary {background:#70e8c5; color:#0a2723; border:0; border-radius:10px;font-size:15px; padding:11px 22px;}
-QPushButton#primary:hover {background:#93f5d9;}
-QPushButton#primary:pressed {background:#50cba9;}
-QPushButton#primary:disabled {background:#30483f;color:#83b6a7;}
-QPushButton#ghost {background:rgba(20,21,36,178);border:1px solid rgba(255,255,255,70);color:#fff;border-radius:10px;padding:10px 20px;font-size:14px;}
-QPushButton#ghost:hover {background:#393148;}
-QPushButton#ghost:disabled {color:#9095a5;}
-QPushButton#link {background:transparent;border:0;color:#73e8c6;padding:6px 2px;font-weight:600;}
-QPushButton#link:hover {color:#b3ffe9;}
-QPushButton#stop {background:#442731;border:1px solid #864350;color:#ffc2cb;}
-QPushButton#stop:disabled {border-color:#282f3e;color:#727d90;background:#191d27;}
-QPushButton#nav {border:1px solid transparent;color:#aab5c7;background:transparent;text-align:left;padding:11px 14px;font-size:14px;font-weight:550;border-radius:9px;}
-QPushButton#nav:hover {color:white;background:#202632;}
-QPushButton#nav:checked {background:#203a37;color:#7af2ce;font-weight:650;}
-QPushButton#nav:focus, QPushButton#link:focus {border:1px solid #4d8074;}
-QComboBox {padding:7px 30px 7px 12px;font-size:13px;font-weight:500;min-height:18px;}
+QLabel#heading {font-size:34px;font-weight:800;letter-spacing:-1px;}
+QLabel#section {font-size:16px;font-weight:700;}
+QLabel#meta {color:#a5abb0;font-size:13px;}
+QLabel#setting {font-weight:600;font-size:14px;}
+QLabel#stat {font-size:30px;font-weight:800;letter-spacing:-.6px;}
+QLabel#state {font-size:22px;font-weight:700;}
+QLabel#lead {color:#d9d6cc;font-size:14px;}
+QPushButton, QComboBox, QLineEdit, QPlainTextEdit {border:1px solid transparent;border-radius:8px;
+  padding:8px 13px;color:#f7f3e8;background:#232931;selection-color:#1c1300;selection-background-color:#ffc21a;}
+QLineEdit, QPlainTextEdit {background:#0a0d12;}
+QPushButton {font-weight:650;font-size:13px;}
+QPushButton:hover, QComboBox:hover {background:#303842;}
+QPushButton:pressed {background:#3b4550;}
+QPushButton:focus, QComboBox:focus, QLineEdit:focus, QPlainTextEdit:focus {border:1px solid #ffc21a;}
+QPushButton:disabled,QComboBox:disabled {background:#1a1f26;color:#737a82;}
+QPushButton#primary {background:#ffc21a;color:#1c1300;font-size:14px;font-weight:750;padding:9px 18px;}
+QPushButton#launch {background:#ffc21a;color:#1c1300;font-size:18px;font-weight:800;padding:0 22px;}
+QPushButton#primary:hover, QPushButton#launch:hover {background:#ffd45c;}
+QPushButton#primary:pressed, QPushButton#launch:pressed {background:#e6a900;}
+QPushButton#launch:focus, QPushButton#primary:focus {border:2px solid #fff1d6;}
+QPushButton#link {background:transparent;color:#ffc21a;padding:6px 2px;}
+QPushButton#link:hover {color:#ffdf85;}
+QPushButton#stop {background:#4a1f1a;color:#ffc4b8;}
+QPushButton#stop:hover {background:#642a22;}
+QPushButton#stop:disabled {color:#737a82;background:#1a1f26;}
+QPushButton#nav {color:#a5abb0;background:transparent;border-radius:8px;padding:9px 13px;font-size:14px;font-weight:650;}
+QPushButton#nav:hover {color:#f7f3e8;background:#1a1f26;}
+QPushButton#nav:checked {color:#f7f3e8;background:#232931;}
+QPushButton#nav:focus, QPushButton#link:focus {border:1px solid #ffc21a;}
+QPushButton#health {color:#d9d6cc;background:transparent;padding:9px 11px;font-weight:600;}
+QPushButton#health:hover {background:#1a1f26;}
+QComboBox {padding:7px 30px 7px 13px;font-size:13px;font-weight:600;min-height:18px;}
 QComboBox::drop-down {width:0px; border:0;}
-QComboBox QAbstractItemView {background:#212734;color:#eaf1f7;selection-background-color:#355750;selection-color:white;border:1px solid #414958;outline:0;padding:5px;}
-QScrollBar:vertical {background:transparent;width:7px;margin:2px 0;}
-QScrollBar::handle:vertical {background:#394454;border-radius:3px;min-height:34px;}
+QComboBox QAbstractItemView {background:#232931;color:#f7f3e8;selection-background-color:#ffc21a;selection-color:#1c1300;border:0;outline:0;padding:5px;}
+QScrollBar:vertical {background:transparent;width:9px;margin:2px;}
+QScrollBar::handle:vertical {background:#3b434d;border-radius:2px;min-height:34px;}
 QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
 QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent;}
-QDialog,QMessageBox {background:#161b25;}
-QToolTip {color:#fff;background:#293347;border:1px solid #43536b;padding:5px;}
+QDialog,QMessageBox {background:#12161c;}
+QToolTip {color:#f7f3e8;background:#232931;border:0;padding:6px;}
 """
 
 PAGES = ("play", "graphics", "controls", "benchmarks", "system", "console")
@@ -135,19 +139,21 @@ def create_window(m, api, app):
         f.setFixedHeight(1)
         return f
 
-    def section(parent, title, action=None):
-        row = layout(gap=8)
-        row.addWidget(label(title, "section"))
-        row.addStretch()
+    def panel(parent, title, action=None):
+        if parent.count() > 2:
+            parent.addWidget(rule())
+        line = layout(padding=(0, 6, 0, 10), gap=24)
+        side = layout(vertical=True, padding=(0, 13, 0, 0), gap=8)
+        head = label(title, "section", True)
+        head.setFixedWidth(170)
+        side.addWidget(head)
         if action:
-            row.addWidget(action)
-        parent.addLayout(row)
-
-    def panel(parent):
-        f = W.QFrame()
-        f.setObjectName("card")
-        box = layout(f, True, (18, 2, 18, 2))
-        parent.addWidget(f)
+            side.addWidget(action, 0, A.AlignLeft)
+        side.addStretch()
+        line.addLayout(side)
+        box = layout(vertical=True)
+        line.addLayout(box, 1)
+        parent.addLayout(line)
         return box
 
     def row(parent, glyph, title, hint="", widgets=(), small=False):
@@ -155,7 +161,7 @@ def create_window(m, api, app):
             parent.addWidget(rule())
         line = layout(padding=(0, 9 if small else 12, 0, 9 if small else 12), gap=13)
         if glyph:
-            line.addWidget(icon(glyph, "#9faec1", 19))
+            line.addWidget(icon(glyph, DIM, 19))
         texts = layout(vertical=True, gap=3)
         texts.addWidget(label(title, "setting"))
         if hint:
@@ -188,14 +194,14 @@ def create_window(m, api, app):
             p.setPen(Qt.PenStyle.NoPen)
             if not self.isEnabled():
                 p.setOpacity(.38)
-            p.setBrush(G.QColor(MINT if self.isChecked() else "#424c5c"))
-            p.drawRoundedRect(C.QRectF(2, 3, 40, 22), 11, 11)
-            p.setBrush(G.QColor("#102b27" if self.isChecked() else "#e2e8ef"))
-            p.drawEllipse(C.QPointF(31 if self.isChecked() else 13, 14), 8, 8)
+            p.setBrush(G.QColor(SUN if self.isChecked() else "#3b434d"))
+            p.drawRoundedRect(C.QRectF(2, 3, 40, 22), 7, 7)
+            p.setBrush(G.QColor(DARK if self.isChecked() else WHITE))
+            p.drawRoundedRect(C.QRectF(23 if self.isChecked() else 5, 6, 16, 16), 4.5, 4.5)
             if self.hasFocus():
-                p.setPen(G.QPen(G.QColor(MINT), 1))
+                p.setPen(G.QPen(G.QColor(CREAM), 1.5))
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawRoundedRect(C.QRectF(.5, 1, 43, 26), 12, 12)
+                p.drawRoundedRect(C.QRectF(1, 1.5, 42, 25), 8, 8)
             p.end()
 
     class Profile(W.QAbstractButton):
@@ -207,23 +213,18 @@ def create_window(m, api, app):
             self.setToolTip(hint)
             self.setCursor(pointer)
             self.setSizePolicy(W.QSizePolicy.Policy.Expanding, W.QSizePolicy.Policy.Fixed)
-            self.setFixedHeight(106)
+            self.setFixedHeight(88)
 
         def paintEvent(self, event):
             p = G.QPainter(self)
             p.setRenderHint(G.QPainter.RenderHint.Antialiasing)
             on = self.isChecked()
-            hover = self.underMouse() or self.hasFocus()
-            p.setPen(G.QPen(G.QColor(MINT if on else "#586475" if hover else "#2b3240"), 1.5 if on else 1))
-            p.setBrush(G.QColor("#19332f" if on else "#222938" if hover else "#191e29"))
-            p.drawRoundedRect(C.QRectF(1, 1, self.width()-2, self.height()-2), 13, 13)
-            p.drawPixmap(15, 14, image(self.glyph, MINT if on else "#aebcd1", 23))
-            p.setPen(G.QPen(G.QColor(MINT if on else "#4b5364"), 1.3))
-            p.setBrush(G.QColor(MINT) if on else Qt.BrushStyle.NoBrush)
-            p.drawEllipse(C.QPointF(self.width()-21, 22), 7, 7)
-            if on:
-                p.drawPixmap(self.width()-26, 17, image("check", "#102820", 10))
-            for text, y, size, weight, tint in ((self.title, 64, 15, 650, WHITE), (self.hint, 86, 12, 400, "#adbdc7" if on else DIM)):
+            fill = G.QColor(SUN) if on else G.QColor(48, 56, 66, 240) if self.underMouse() else G.QColor(10, 13, 18, 205)
+            p.setPen(G.QPen(G.QColor(CREAM), 2) if self.hasFocus() else Qt.PenStyle.NoPen)
+            p.setBrush(fill)
+            p.drawRoundedRect(C.QRectF(1, 1, self.width()-2, self.height()-2), 8, 8)
+            p.drawPixmap(self.width()-37, 14, image(self.glyph, DARK if on else DIM, 22))
+            for text, y, size, weight, tint in ((self.title, 52, 16, 650, DARK if on else WHITE), (self.hint, 73, 12, 400, "#4d3700" if on else DIM)):
                 f = self.font()
                 f.setPixelSize(size)
                 f.setWeight(G.QFont.Weight.DemiBold if weight > 400 else G.QFont.Weight.Normal)
@@ -232,11 +233,26 @@ def create_window(m, api, app):
                 p.drawText(15, y, G.QFontMetrics(f).elidedText(text, Qt.TextElideMode.ElideRight, self.width()-23))
             p.end()
 
-    class Hero(W.QFrame):
+    class Wordmark(W.QWidget):
+        def __init__(self, lines, height):
+            super().__init__()
+            art, ratio = lettering(lines)
+            self.art = QSvgRenderer(C.QByteArray(art))
+            self.setFixedSize(round(height*ratio), height)
+            self.setAccessibleName("VIctory-Tux")
+
+        def paintEvent(self, event):
+            p = G.QPainter(self)
+            p.setRenderHint(G.QPainter.RenderHint.Antialiasing)
+            self.art.render(p, C.QRectF(self.rect()))
+            p.end()
+
+    class Seafront(W.QWidget):
+        """The Play page: the poster covers it and keeps Tux whole at any window shape."""
+        art = QSvgRenderer(C.QByteArray(poster()))
+
         def __init__(self):
             super().__init__()
-            self.art = QSvgRenderer(C.QByteArray(coastline()))
-            self.setFixedHeight(268)
             self.cache = None
 
         def paintEvent(self, event):
@@ -245,40 +261,16 @@ def create_window(m, api, app):
             if not self.cache or self.cache[0] != key:
                 pix = G.QPixmap(round(self.width()*ratio), round(self.height()*ratio))
                 pix.setDevicePixelRatio(ratio)
-                pix.fill(Qt.GlobalColor.transparent)
+                pix.fill(G.QColor("#0a0d12"))
                 p = G.QPainter(pix)
                 p.setRenderHint(G.QPainter.RenderHint.Antialiasing)
-                clip = G.QPainterPath()
-                clip.addRoundedRect(C.QRectF(self.rect()), 17, 17)
-                p.setClipPath(clip)
-                self.art.render(p, C.QRectF(self.rect()))
+                scale = max(self.width()/1200, self.height()/640)
+                self.art.render(p, C.QRectF(self.width()-1200*scale, 0, 1200*scale, 640*scale))
                 p.end()
                 self.cache = key, pix
             p = G.QPainter(self)
             p.drawPixmap(0, 0, self.cache[1])
-            p.setRenderHint(G.QPainter.RenderHint.Antialiasing)
-            f = self.font()
-            f.setPixelSize(11)
-            f.setWeight(G.QFont.Weight.Bold)
-            f.setLetterSpacing(G.QFont.SpacingType.AbsoluteSpacing, 2.4)
-            p.setFont(f)
-            p.fillRect(37, 58, 24, 2, G.QColor(MINT))
-            p.setPen(G.QColor("#e2e4fa"))
-            p.drawText(72, 63, "LINUX   /   PROTON")
-            p.save()
-            p.translate(28, 140)
-            p.shear(-.16, 0)
-            f.setPixelSize(66)
-            f.setWeight(G.QFont.Weight.Black)
-            f.setLetterSpacing(G.QFont.SpacingType.AbsoluteSpacing, -3.2)
-            p.setFont(f)
-            p.setPen(G.QColor("#fcfcff"))
-            p.drawText(0, 0, "VIctory")
-            p.setPen(G.QColor(MINT))
-            p.drawText(G.QFontMetrics(f).horizontalAdvance("VIctory")+9, 0, "Tux")
-            p.restore()
             p.end()
-
 
     class Window(W.QMainWindow):
         def __init__(self):
@@ -305,75 +297,78 @@ def create_window(m, api, app):
             frame = W.QWidget()
             frame.setObjectName("shell")
             self.setCentralWidget(frame)
-            body = layout(frame)
-            rail = W.QFrame()
-            self.rail = rail
-            self.rail_labels = []
-            rail.setObjectName("rail")
-            rail.setFixedWidth(204)
-            body.addWidget(rail)
+            frame.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            frame.setFocus()  # not the first tab: nothing looks selected until the keyboard is used
+            body = layout(frame, True)
+            bar = W.QFrame()
+            bar.setObjectName("bar")
+            bar.setFixedHeight(62)
+            body.addWidget(bar)
             self.stack = W.QStackedWidget()
             body.addWidget(self.stack, 1)
-            side = layout(rail, True, (14, 26, 14, 20), 5)
-            brand = layout(padding=(9, 0, 0, 0), gap=10)
-            brand.addWidget(icon("tux", size=34))
-            title = label("VIctory-Tux")
-            title.setStyleSheet("font-size:19px; font-weight:750; letter-spacing:-.7px;")
-            self.rail_labels.append(title)
-            brand.addWidget(title)
-            brand.addStretch()
-            side.addLayout(brand)
+            top = layout(bar, padding=(20, 0, 16, 0), gap=4)
+            top.addWidget(icon("tux", size=34))
+            top.addSpacing(16)
             entries = [
                 ("play", "Play", "home"), ("graphics", "Graphics", "tune"), ("controls", "Controls", "controls"),
                 ("benchmarks", "Benchmarks", "stats"), ("system", "System", "cpu"), ("console", "Console", "terminal"),
             ]
             self.entries = entries
             for index, (key, title, glyph) in enumerate(entries):
-                if index in (0, 3):
-                    side.addSpacing(25 if index == 0 else 20)
-                    heading = label("LAUNCHER" if index == 0 else "TOOLS", "micro")
-                    heading.setContentsMargins(14, 0, 0, 7)
-                    self.rail_labels.append(heading)
-                    side.addWidget(heading)
-                b = button("  "+title, lambda k=key: self.goto(k), glyph, "nav", DIM)
+                b = button(title, lambda k=key: self.goto(k), glyph, "nav", DIM)
                 b.setCheckable(True)
-                b.setFixedHeight(45)
+                b.setFixedHeight(40)
                 b.setAccessibleName(title)
+                b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
                 self.nav[key] = b
-                side.addWidget(b)
+                top.addWidget(b)
                 G.QShortcut(G.QKeySequence(f"Ctrl+{index+1}"), self, activated=lambda k=key: self.goto(k))
-            side.addStretch()
-            self.health = button("  Check setup", lambda: self.goto("system"), "warn", "nav", "#efb877")
-            side.addWidget(self.health)
-            side.addWidget(rule())
+            top.addStretch()
+            self.version = label(version.lstrip("v").split("-")[0] + " Nightly " + version.rsplit(".", 1)[-1].zfill(2), "meta")
+            top.addWidget(self.version)
             issue = "https://github.com/itzwayago/VIctory-Tux"
-            self.github = button("  GitHub", lambda: self.url(issue), "github", "nav", DIM)
+            self.issue = issue
+            self.github = button("", lambda: self.url(issue), "github", "nav", DIM)
             self.github.setToolTip("GitHub")
             self.github.setAccessibleName("GitHub")
+            top.addWidget(self.github)
+            # The dock stays under every page, so the game can start from anywhere.
+            dock = W.QFrame()
+            dock.setObjectName("dock")
+            dock.setFixedHeight(84)
+            base = layout(dock, padding=(24, 0, 20, 0), gap=12)
+            facts = layout(vertical=True, gap=3)
+            facts.setAlignment(A.AlignVCenter)
+            self.dock_title = label("", "section")
+            self.dock_note = label("", "meta")
+            for item in (self.dock_title, self.dock_note):
+                item.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
+                facts.addWidget(item)
+            base.addLayout(facts, 1)
+            self.health = button("Check setup", lambda: self.goto("system"), "warn", "health", SUN)
             self.health.setAccessibleName("System readiness")
-            side.addWidget(self.github)
-            release = layout(padding=(12, 4, 2, 0), gap=7)
-            dot = label("●")
-            dot.setStyleSheet("color:#73e8c6; font-size:11px;")
-            release.addWidget(dot)
-            release.addWidget(label(version.lstrip("v").split("-")[0] + "  ·  Nightly " + version.rsplit(".", 1)[-1].zfill(2), "meta"))
-            release.addStretch()
-            side.addLayout(release)
-            self.issue = issue
-            self.rail_labels.extend([dot, release.itemAt(1).widget()])
+            base.addWidget(self.health)
+            self.dry = button("Dry run", lambda: self.play(dry=True), "terminal")
+            self.dry.setFixedHeight(52)
+            self.jobs.append(self.dry)
+            base.addWidget(self.dry)
+            self.launch = button("Launch game", self.launch_click, "play", "launch", DARK)
+            self.launch.setFixedSize(212, 52)
+            base.addWidget(self.launch)
             for key in PAGES:
                 scroll = W.QScrollArea()
                 scroll.setWidgetResizable(True)
                 scroll.setFrameShape(W.QFrame.Shape.NoFrame)
-                root = W.QWidget()
-                root.setObjectName("page")
+                root = Seafront() if key == "play" else W.QWidget()
+                root.setObjectName("play" if key == "play" else "page")
                 root.setMinimumWidth(745)
-                content = layout(root, True, (29, 26, 29, 25), 13)
+                content = layout(root, True, (40, 34, 40, 26) if key == "play" else (40, 30, 40, 26), 10)
                 getattr(self, "page_"+key)(content)
-                if key != "console":
+                if key not in ("play", "console"):
                     content.addStretch()
                 scroll.setWidget(root)
                 self.stack.addWidget(scroll)
+            body.addWidget(dock)
             self.sync()
             self.refresh()
             self.goto("play")
@@ -391,12 +386,10 @@ def create_window(m, api, app):
         def goto(self, key):
             self.current = key
             self.stack.setCurrentIndex(PAGES.index(key))
-            self.nav[key].setFocus(Qt.FocusReason.OtherFocusReason)
             for name, title, glyph in self.entries:
                 b = self.nav[name]
                 b.setChecked(key == name)
-                b.setIcon(G.QIcon(image(glyph, MINT if key == name else DIM, 19)))
-                b.setIconSize(C.QSize(19, 19))
+                b.setIcon(G.QIcon(image(glyph, SUN if key == name else DIM, 17)))
             if key == "system":
                 self.refresh()
 
@@ -409,7 +402,7 @@ def create_window(m, api, app):
             if action:
                 top.addWidget(action)
             area.addLayout(top)
-            area.addSpacing(5)
+            area.addSpacing(8)
 
         def choice(self, field, title, values):
             item = Combo()
@@ -454,7 +447,7 @@ def create_window(m, api, app):
                     else:
                         item.setChecked(value)
                     disabled = (key in ("gpu_detile", "frame_gen", "fg_type", "upscaler", "scale_mode") and self.cfg.profile == "safe")
-                    disabled |= key in ("fps_cap", "wine_reserved_pages") and self.cfg.profile == "safe"
+                    disabled |= key in ("fps_cap", "wine_reserved_pages", "previous_shaders", "keep_targets") and self.cfg.profile == "safe"
                     disabled |= key == "split_pacing" and not m.split_available(self.cfg)
                     if key == "split_pacing" and disabled:
                         item.setChecked(False)
@@ -466,52 +459,59 @@ def create_window(m, api, app):
             self.preview.setText(shlex.join(["play.sh", *m.build_play_args(self.cfg)]))
             self.preview.setCursorPosition(0)
             selection = next((p[1] for p in PROFILES if p[0] == self.cfg.profile), "Balanced")
-            self.profile_note.setText("Profile  /  " + selection)
+            self.profile_note.setText("Profile: " + selection)
+            self.dock_title.setText(selection)
+            chosen = [next(t for t, v in choices if v == getattr(self.cfg, field))
+                      for field, choices in (("upscaler", UPSCALERS), ("frame_gen", AUTO))]
+            cap = self.cfg.fps_cap
+            limit = {"auto": "Profile default", "off": "Uncapped"}.get(cap, cap + " FPS")
+            self.dock_note.setText(f"Upscaler: {chosen[0]}  ·  Frame generation: {chosen[1]}  ·  Frame rate: {limit}")
 
         def save(self):
             self.save_timer.stop()
             if not m.save_config(self.cfg, self.settings_root):
                 self.console.appendPlainText("Settings could not be saved. Check folder permissions.")
-                self.health.setText("  Save failed")
+                self.health.setText("Save failed")
                 self.health.setToolTip("Check write permissions in the runtime directory.")
 
         def page_play(self, area):
-            self.hero = Hero()
-            buttons = layout(self.hero, padding=(36, 0, 0, 50), gap=11)
-            buttons.setAlignment(A.AlignBottom | A.AlignLeft)
-            self.launch = button("  Launch game", self.launch_click, "play", "primary", "#102820")
-            self.launch.setFixedSize(177, 46)
-            self.dry = button("  Dry run", lambda: self.play(dry=True), "terminal", "ghost")
-            self.dry.setFixedSize(126, 46)
-            self.jobs.append(self.dry)
-            buttons.addWidget(self.launch)
-            buttons.addWidget(self.dry)
-            area.addWidget(self.hero)
-            area.addSpacing(9)
-            section(area, "Launch profile")
-            bar = layout(gap=10)
+            area.addWidget(Wordmark([("VICTORY", CREAM), ("TUX", SUN)], 176), 0, A.AlignLeft)
+            area.addSpacing(16)
+            self.state = label("", "state")
+            self.state_note = label("", "lead", True)
+            self.state_note.setFixedWidth(400)
+            area.addWidget(self.state)
+            area.addWidget(self.state_note)
+            self.play_status = label("", "lead", True)
+            self.play_status.setFixedWidth(400)
+            self.play_status.hide()
+            area.addWidget(self.play_status)
+            area.addStretch()
+            area.addSpacing(16)
+            bar = layout(gap=8)
             for key, name, hint, glyph in PROFILES:
                 b = Profile(name, hint, glyph)
                 b.clicked.connect(lambda _, k=key: self.change("profile", k))
                 bar.addWidget(b, 1)
                 self.profile_buttons[key] = b
             area.addLayout(bar)
-            area.addSpacing(6)
-            section(area, "Quick settings", button("All graphics settings   →", lambda: self.goto("graphics"), kind="link"))
-            box = panel(area)
-            self.option(box, "upscaler", "Upscaler", "", "display", UPSCALERS, True)
-            self.option(box, "frame_gen", "Frame generation", "", "layers", AUTO, True)
-            self.option(box, "mnk", "Mouse & keyboard", "", "keyboard", small=True)
-            self.option(box, "bench", "Capture frame times", "", "wave", small=True)
-            self.play_status = label("", "meta", True)
-            self.play_status.hide()
-            area.addWidget(self.play_status)
+            quick = W.QFrame()
+            quick.setObjectName("glass")
+            line = layout(quick, padding=(16, 9, 14, 9), gap=10)
+            for field, title, choices in (("upscaler", "Upscaler", UPSCALERS), ("frame_gen", "Frame generation", AUTO)):
+                line.addWidget(label(title, "setting"))
+                item = self.choice(field, title, choices)
+                item.setFixedWidth(140)
+                line.addWidget(item)
+                line.addStretch()
+            line.addWidget(label("Record frame times", "setting"))
+            line.addWidget(self.toggle("bench", "Capture frame times"))
+            area.addWidget(quick)
 
         def page_graphics(self, area):
             self.profile_note = label("", "meta")
             self.heading(area, "Graphics", "Choose how the game renders and presents each frame.", self.profile_note)
-            section(area, "Rendering")
-            box = panel(area)
+            box = panel(area, "Rendering")
             self.option(box, "upscaler", "Upscaler", "Automatic follows the active hardware profile.", "display", UPSCALERS)
             self.option(box, "scale_mode", "Upscaling quality", "Select an upscaler to override the profile.", "focus", [
                 ("Profile default","auto"), ("Quality","quality"), ("Balanced","balanced"),
@@ -523,8 +523,7 @@ def create_window(m, api, app):
                         [("Profile default", "auto"), ("Uncapped", "off")] +
                         [(f"{rate} FPS", str(rate)) for rate in (30, 40, 45, 50, 60, 72, 90, 120)])
             self.option(box, "split_pacing", "Split frame pacing", "Experimental. Choose a cap and turn off frame generation.", "clock")
-            section(area, "Lighting & textures")
-            box = panel(area)
+            box = panel(area, "Lighting & textures")
             self.option(box, "rt_shadows", "Ray tracing", "Enable the hardware ray tracing path.", "spark")
             self.option(box, "lighting", "Ambient lighting", "Control the ambient fill in shadowed areas.", "layers", AUTO)
             self.option(box, "gpu_detile", "GPU detiling", "Experimental texture conversion. Turn off if surfaces look wrong.", "cpu")
@@ -533,8 +532,10 @@ def create_window(m, api, app):
             self.advanced = W.QWidget()
             self.advanced.setVisible(False)
             area.addWidget(self.advanced)
-            box = panel(layout(self.advanced, True))
+            box = panel(layout(self.advanced, True), "Experiments and fixes")
             self.option(box, "wine_reserved_pages", "Reserve pages on Wine", "Experimental. Commit memory as views are mapped. Test separately.")
+            self.option(box, "previous_shaders", "Previous shader translation", "For comparisons. Builds shaders as Nightly 03 did, in a separate cache.")
+            self.option(box, "keep_targets", "Keep render targets in VRAM", "Experimental. Asks the driver to move textures out first when memory runs short.")
             self.option(box, "skip_probes", "Skip distant probes", "Only applies with ambient lighting on and ray tracing off.")
             self.option(box, "sampled_evict", "Sampled eviction", "Experimental. Can cause flickering foliage.")
             self.option(box, "face_fix", "Face texture fix", "Keep an additional compute pass enabled.")
@@ -548,36 +549,35 @@ def create_window(m, api, app):
 
         def page_controls(self, area):
             self.heading(area, "Controls", "Manage keyboard input, overlays and Linux session options.")
-            section(area, "Input")
-            box = panel(area)
+            box = panel(area, "Input")
             self.option(box, "mnk", "Mouse & keyboard", "Use your runtime’s bindings.ini file.", "keyboard")
             row(box, "controls", "Key bindings", "Changes apply to your next launch.", [button("Edit bindings", self.edit_bindings)])
-            section(area, "Linux integration")
-            box = panel(area)
+            box = panel(area, "Linux integration")
             self.option(box, "gamemode", "GameMode", "Use gamemoderun when available.", "fast")
             self.option(box, "mangohud", "MangoHud", "Show performance information over the game.", "stats")
             self.option(box, "gamescope", "Gamescope", "Run inside a Gamescope session.", "display")
             self.option(box, "sharp_1440p", "Gamescope FSR sharpening", "Also enables Gamescope. Sets the sharpening level to 3.", "focus")
-            section(area, "Additional launch flags")
+            box = panel(area, "Additional launch flags")
+            box.addSpacing(8)
             self.extra = W.QLineEdit(self.cfg.extra_args)
             self.extra.setPlaceholderText("For example, --gs-windowed")
             self.extra.setAccessibleName("Additional launch flags")
             self.extra.textEdited.connect(lambda v: self.change("extra_args", v))
-            area.addWidget(self.extra)
-            area.addWidget(label("Flags are passed directly to play.sh. To see the complete command, open Console.", "meta", True))
+            box.addWidget(self.extra)
+            box.addSpacing(6)
+            box.addWidget(label("Flags are passed directly to play.sh. To see the complete command, open Console.", "meta", True))
 
 
         def page_benchmarks(self, area):
             self.heading(area, "Benchmarks", "Measure rendered frames before frame generation.",
                          button("Open logs", self.open_logs, "folder"))
-            box = panel(area)
+            box = panel(area, "Recording")
             self.option(box, "bench", "Capture frame times", "Save a local CSV for each game session. No uploads.", "wave")
-            section(area, "Frame report")
-            box = panel(area)
+            box = panel(area, "Frame report")
             self.last_capture = None
             self.capture_name = label("No capture selected", "meta")
             pick = layout(padding=(0, 14, 0, 14), gap=10)
-            pick.addWidget(icon("file", MINT, 21))
+            pick.addWidget(icon("file", OK, 21))
             self.capture_name.setTextFormat(C.Qt.TextFormat.PlainText)
             self.capture_name.setMinimumWidth(60)
             self.capture_name.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Preferred)
@@ -605,8 +605,7 @@ def create_window(m, api, app):
             self.copy.setEnabled(False)
             footer.addWidget(self.copy)
             box.addLayout(footer)
-            section(area, "Run a comparison")
-            box = panel(area)
+            box = panel(area, "Run a comparison")
             row(box, "clock", "Use a repeatable route", "Warm the shader cache, load the same save and drive for two minutes.")
             row(box, "layers", "Change one setting", "Keep frame generation off and repeat the route at the same resolution.")
             row(box, "external", "Share a result", "Include your GPU, driver and Proton version. Remove private paths.",
@@ -615,8 +614,7 @@ def create_window(m, api, app):
         def page_system(self, area):
             self.heading(area, "System", "Manage the runtime, Proton and optional libraries.",
                          button("Check again", self.refresh, "refresh"))
-            section(area, "Folders")
-            paths = panel(area)
+            paths = panel(area, "Folders")
             for field, title in (("game_dir", "Game"), ("runtime_dir", "Runtime"), ("proton_dir", "Proton")):
                 edit = W.QLineEdit(getattr(self.cfg, field))
                 edit.setAccessibleName(title+" directory")
@@ -627,17 +625,15 @@ def create_window(m, api, app):
                 self.paths[field] = edit
                 browse = button("Browse", lambda k=field: self.browse(k), "folder")
                 row(paths, None, title, widgets=[edit, browse], small=True)
-            section(area, "Hardware")
-            box = panel(area)
+            box = panel(area, "Hardware")
             self.option(box, "gpu_profile", "GPU memory profile", "Driver tuning only. Vulkan selects the physical GPU.", "cpu",
                         [("Automatic", "auto"),("AMD Radeon", "amd"),("NVIDIA ≤ 8 GB","nvidia-8gb"),
                          ("NVIDIA 12 GB","nvidia-12gb"),("NVIDIA ≥ 16 GB","nvidia-16gb"),("Generic","generic")])
             info = self.info
             row(box, "display", info["gpu"], "  ·  ".join(t for t in (info["vram"], info["cpu_ram"]) if t != "—"),
                 [label("Proton  /  "+info["proton"], "meta")])
-            section(area, "Installation checks")
             self.checks = {}
-            checks = panel(area)
+            checks = panel(area, "Installation checks")
             actions = (
                 ("victory.exe","Runtime","Install runtime",self.install),
                 ("Game EXE","Game files","Browse",lambda: self.browse("game_dir")),
@@ -664,7 +660,7 @@ def create_window(m, api, app):
         def page_console(self, area):
             self.heading(area, "Console", "Check the launch command and view output from this session.",
                          button("Open logs", self.open_logs, "folder"))
-            section(area, "Launch command")
+            area.addWidget(label("Launch command", "section"))
             self.preview = W.QLineEdit()
             self.preview.setAccessibleName("Launch command")
             self.preview.setReadOnly(True)
@@ -683,9 +679,6 @@ def create_window(m, api, app):
             self.stop = button("Stop", self.stop_process, "stop", "stop")
             self.stop.setEnabled(False)
             strip.addWidget(self.stop)
-            b = button("Dry run", lambda: self.play(dry=True), "terminal")
-            self.jobs.append(b)
-            strip.addWidget(b)
             area.addLayout(strip)
 
         def refresh(self):
@@ -701,28 +694,28 @@ def create_window(m, api, app):
                 optional = name not in required
                 status.setText("Installed" if ok else "Optional" if optional else "Missing")
                 status.setToolTip(info)
-                status.setStyleSheet("color:"+ (MINT if ok else DIM if optional else "#f9bc83"))
+                status.setStyleSheet("color:"+ (OK if ok else DIM if optional else "#f9bc83"))
                 if not ok and not optional:
                     missing.append(name)
-            self.health.setText("" if self.width() < 1020 else ("  Check setup" if missing else "  System ready"))
+            self.health.setText("Check setup" if missing else "System ready")
             self.health.setToolTip("Missing " + ", ".join(missing) if missing else "Required files detected")
-            self.health.setIcon(G.QIcon(image("warn" if missing else "check", "#f4b77a" if missing else MINT, 18)))
+            self.health.setIcon(G.QIcon(image("warn" if missing else "check", SUN if missing else OK, 17)))
+            names = {"victory.exe": "the runtime", "Game EXE": "your game files", "d3dcompiler_47": "the D3D compiler"}
+            self.state.setText("Finish setup to play" if missing else "Ready to play")
+            self.state_note.setText("Still needed: " + ", ".join(names.get(n, n) for n in missing) + "." if missing
+                                    else "Runtime, Proton and game files found.")
             self.missing = missing
 
         def resizeEvent(self, event):
             super().resizeEvent(event)
             if not hasattr(self, "nav") or not self.nav:
                 return
-            compact = self.width() < 1020
-            self.rail.setFixedWidth(72 if compact else 204)
+            compact = self.width() < 940
             for key, title, _ in self.entries:
                 b = self.nav[key]
                 b.setText("" if compact else "  "+title)
-                b.setToolTip(title)
-            for widget in self.rail_labels:
-                widget.setVisible(not compact)
-            self.github.setText("" if compact else "  GitHub")
-            self.health.setText("" if compact else ("  Check setup" if self.missing else "  System ready"))
+                b.setToolTip(title if compact else "")
+            self.version.setVisible(not compact)
 
         def commit_paths(self):
             changed = False
@@ -866,7 +859,7 @@ def create_window(m, api, app):
                 b.setEnabled(not active)
             self.stop.setEnabled(active)
             self.launch.setText("  View console" if active else "  Launch game")
-            self.launch.setIcon(G.QIcon(image("terminal" if active else "play", "#102820", 17)))
+            self.launch.setIcon(G.QIcon(image("terminal" if active else "play", DARK, 17)))
 
         def start(self, command, env=None, report=None):
             if self.proc is not None:
@@ -960,7 +953,6 @@ def run(m, api, screenshot_out, page):
     win = create_window(m, api, app)
     win.goto(page)
     win.show()
-    win.nav[page].setFocus()
     if screenshot_out:
         out = Path(screenshot_out)
         out.parent.mkdir(parents=True, exist_ok=True)

@@ -304,6 +304,13 @@ pub(crate) struct Shader {
     pub entry: usize,
 }
 
+/// `VICTORY_RADEON_PASSES=0`: a Radeon host gets the clean-up passes every host gets and no more
+/// (`bitcode/opt/values.rs`).
+fn radeon_passes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RADEON_PASSES").is_none_or(|v| v != "0"))
+}
+
 impl Shader {
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
@@ -623,9 +630,20 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let radeon = super::lower::on_rdna() && radeon_passes_on();
+        // (elsewhere only when asked for: see `opt::DEFAULT`)
+        if radeon && passes & super::bitcode::opt::BARRIERS != 0 {
+            passes |= super::bitcode::opt::FENCES;
+        }
         if passes != 0 {
             self.m.optimise(passes);
+            if radeon {
+                let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+                // `CS_ScreenProbes_ActivateRays`, which the placement was timed on.
+                let measured = super::lower::is_program("39f0e9aeb156a61c");
+                self.m.for_radeon(passes, compute, measured);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

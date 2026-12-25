@@ -147,6 +147,15 @@ class Nightly(unittest.TestCase):
         settings.write_text('{"fps60":true,"fps_cap":"-100"}')
         self.assertEqual(ui.load_config(self.root).fps_cap, "auto")
 
+    def test_shader_and_memory_switches(self):
+        flags = {"--previous-shaders", "--keep-targets"}
+        cfg = ui.load_config(self.root)
+        self.assertFalse(flags.intersection(ui.build_play_args(cfg)))
+        cfg.previous_shaders = cfg.keep_targets = True
+        self.assertTrue(flags.issubset(ui.build_play_args(cfg)))
+        cfg.profile = "safe"
+        self.assertFalse(flags.intersection(ui.build_play_args(cfg)))
+
     def test_old_settings_round_trip(self):
         (self.root / "launcher-ui.json").write_text('{"profile":"perf","fg_type":"fsr3","bench":"no"}')
         cfg = ui.load_config(self.root)

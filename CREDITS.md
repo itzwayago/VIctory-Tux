@@ -4,6 +4,8 @@
 
 ## December 2026 backports
 
+Nightly 04 ports shader work by several people. Shared value placement was written by Neutralepflaume, JonasGMorsch, soothad and conewaffler for Larp and VODKA, and reached Tux by way of VGLALALA's VODKA RDNA. The branch condition clean-up comes from iceboerg00's larp-amd. The lighter group barriers and the wave-wide forms come from trustno1-coder's Darner. See the [source notes](docs/NIGHTLY.md#source-notes).
+
 Nightly 03 adapts the frame limiter from SKUZA and the VODKA 0.9.2 contributors. Thanks to timsan and jfm1894 for the Wine page reservation work in VODKA and LarpCity. The benchmark reader supports the VODKA RDNA pre.4 frame time format. See the [source notes](docs/NIGHTLY.md#source-notes) for the revisions and scope.
 
 Thanks to TrustNo1 and the Darner contributors for the scheduling, upload, detiling and FidelityFX fixes. The VIctory-Tux adaptations and tests are based on Darner revision e6245bf5 (GPL-3.0-or-later). VGLALALA and the VODKA RDNA contributors proposed 8×8 compute groups. Their work and Larp More Better informed the streaming changes. See [specific revisions and scope](docs/NIGHTLY.md#source-notes).

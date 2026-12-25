@@ -350,7 +350,7 @@ pub(crate) fn bvh_no_hit_for(
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass except `WIDE` (`447`).
+/// - unset: every pass except `WIDE` and `FENCES` (`447`); a Radeon host adds `FENCES`.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -358,9 +358,10 @@ pub(crate) fn bvh_no_hit_for(
 ///   thread-private store forwarding, and non-aliasing local/shared read reuse, 32 a first-lane read of two host
 ///   waves without the round that asks which half has a lane (where every lane
 ///   has one), 64 the dwords of one console load read by one call for every
-///   four (not on unless asked: `511` is every pass with it), 128 pure
+///   four (not on unless asked: `1023` is every pass), 128 pure
 ///   loop-invariant code motion, 256 adjacent and read-after-read redundant
-///   barrier elimination.
+///   barrier elimination, 512 group barriers without a UAV fence where no
+///   lane can have touched a UAV before (`959` is the usual set with it).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -761,6 +762,49 @@ fn wide_fallback_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_FALLBACK").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_ONE_WAVE_FORMS=0`: a program whose host waves are the console's and whose cross-lane
+/// code sits where not every lane runs is refused at once ([`one_wave_forms`]).
+fn one_wave_forms_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ONE_WAVE_FORMS").is_none_or(|v| v != "0"))
+}
+
+/// `p` (a compute program with one host wave to each console wave) in the exact forms
+/// that move cross-lane code to where every lane runs: without its early-outs, without the
+/// skips no lane is left for, then with the per-lane branches still around that code taken by
+/// the whole wave, as the console takes them ([`widen`]). Nothing has to meet between host
+/// waves, so no barrier goes into those branches.
+fn one_wave_forms(c: &Container, native: &NativeProgram, p: &ir::Program) -> Option<HostShader> {
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let done = |name: &str, r: Result<(HostShader, Option<u32>), ShaderError>| {
+        if why {
+            match &r {
+                Ok((_, wave)) => eprintln!("ONE-WAVE {name}: wave {wave:?}"),
+                Err(e) => eprintln!("ONE-WAVE {name}: {e}"),
+            }
+        }
+        r.ok().map(|(shader, _)| shader)
+    };
+    let forms = [
+        ("without early-outs", ir::without_early_outs(p)),
+        ("without skips", ir::without_skips(p, false)),
+        ("without skips, scalars followed", ir::without_skips(p, true)),
+    ];
+    for (name, q) in &forms {
+        let Some(q) = q else { continue };
+        let Ok(st) = structure::structure(q) else { continue };
+        let Ok(io) = io::raise(q, native) else { continue };
+        let Ok(res) = resource::track(q, &native.layout, native.stage, Some(&st)) else { continue };
+        if let Some(shader) = done(name, emit_program(c, native, q, &st, &io, &res)) {
+            return Some(shader);
+        }
+    }
+    [forms[2].1.as_ref(), Some(p)]
+        .into_iter()
+        .flatten()
+        .find_map(|base| done("wave-wide branches", widen(c, native, base, why, WidenMode::All, false)))
+}
+
 fn emit_strict(
     c: &Container,
     native: &NativeProgram,
@@ -785,6 +829,19 @@ fn emit_strict(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    // Where one host wave is the console's wave (a wave32 program, and a wave64 one on AMD's
+    // 64-lane waves) the forms for two host waves below do not apply, but a wave sum or a lane
+    // mask that sits where not every lane runs stops the program all the same. The exact forms
+    // without early-outs and skips put that code where every lane runs (after Darner c763783c).
+    // `VICTORY_ONE_WAVE_FORMS=0`: refused as before.
+    if native.stage == HwStage::Cs
+        && lower::one_wave_host(native.wave64)
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+        && one_wave_forms_on()
+        && let Some(shader) = one_wave_forms(c, native, p)
+    {
+        return Ok(shader);
+    }
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         if why {
@@ -2157,14 +2214,15 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(all, 511, "every pass including WIDE");
-        assert_eq!(usual, 447, "every pass except WIDE");
+        assert_eq!(all, 1023, "every pass including WIDE");
+        assert_eq!(usual, 447, "every pass except WIDE and FENCES");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("447")), usual);
-        assert_eq!(parse_shader_opt(Some("511")), all);
+        assert_eq!(parse_shader_opt(Some("959")), usual | bitcode::opt::FENCES);
+        assert_eq!(parse_shader_opt(Some("1023")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

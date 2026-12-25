@@ -62,6 +62,8 @@ class LauncherConfig:
     fps_cap: str = "auto"
     split_pacing: bool = False
     wine_reserved_pages: bool = False
+    previous_shaders: bool = False
+    keep_targets: bool = False
     gamemode: bool = True
     scale_mode: str = "auto"
     extra_args: str = ""
@@ -297,6 +299,10 @@ def build_play_args(cfg: LauncherConfig, *, dry_run: bool = False, preload: bool
             args.append("--split-pacing")
         if cfg.wine_reserved_pages:
             args.append("--wine-reserved-pages")
+        if cfg.previous_shaders:
+            args.append("--previous-shaders")
+        if cfg.keep_targets:
+            args.append("--keep-targets")
     if not cfg.gamemode:
         args.append("--no-gamemode")
     if cfg.frame_gen == "on":

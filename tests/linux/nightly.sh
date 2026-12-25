@@ -63,6 +63,11 @@ out="$(bash linux/play.sh balanced --gpu=amd --fps=off --split-pacing "${args[@]
 [[ "$out" == *"TITLE_FPS=0 | INTERVAL_MS=0 | SPLIT=0"* ]]
 out="$(bash linux/play.sh safe --gpu=amd --fps=60 --split-pacing --wine-reserved-pages "${args[@]}")"
 [[ "$out" == *"SPLIT=0 | WINE_RESERVE=0"* ]]
+[[ "$out" == *"OPT=447 | ONE_WAVE=0 | RADEON=0 | KEEP_TARGETS=0"* ]]
+out="$(bash linux/play.sh balanced --gpu=amd "${args[@]}")"
+[[ "$out" == *"OPT=default | ONE_WAVE=1 | RADEON=1 | KEEP_TARGETS=0"* ]]
+out="$(bash linux/play.sh balanced --gpu=nvidia-8gb --previous-shaders --keep-targets "${args[@]}")"
+[[ "$out" == *"OPT=447 | ONE_WAVE=0 | RADEON=0 | KEEP_TARGETS=1"* ]]
 mkdir -p "$rt/bin/ffx"
 touch "$rt/bin/ffx/amd_fidelityfx_loader_dx12.dll" "$rt/bin/ffx/amd_fidelityfx_framegeneration_dx12.dll"
 out="$(bash linux/play.sh framegen --gpu=amd --fg-type=fsr --fps=40 --split-pacing "${args[@]}")"

@@ -1,5 +1,4 @@
 """Original vector artwork and icon paths for the Tux launcher."""
-import math
 import random
 
 ICONS = {
@@ -39,135 +38,128 @@ ICONS = {
 }
 
 
+
+
+INK, CREAM, SUN, CORAL, SEA = "#0a0d12", "#fff1d6", "#ffc21a", "#ff6247", "#0f4650"
+
+
 def icon_svg(name, color):
     if name == "tux":
-        shapes = """<path fill="#79efd1" d="M12 1C6 1 4 6 4 11L1 19L6 18L7 22H17L18 18L23 19L20 11C20 6 18 1 12 1Z"/>
-        <path fill="#0c161b" d="M6 12C5 5 10 4 12 8C14 4 19 5 18 12L16 17L12 20L8 17Z"/>
-        <circle cx="9" cy="10" r="1.2" fill="#eafff8"/><circle cx="15" cy="10" r="1.2" fill="#eafff8"/>
-        <path d="M8 13L12 11.5L16 13L12 16Z" fill="#ffb57d"/>"""
+        shapes = f"""<path fill="{SUN}" d="M12 .8A11.2 11.2 0 1 0 12 23.2A11.2 11.2 0 1 0 12 .8Z"/>
+        <path fill="{INK}" d="M12 3C7.6 3 6 6.500 6 10.500C6 14 5.200 16 4 19.800A11.200 11.200 0 0 0 20 19.800C18.800 16 18 14 18 10.500C18 6.500 16.400 3 12 3Z"/>
+        <path fill="{CREAM}" d="M12 9C11 6.500 7.400 7 7.400 11C7.400 14 9.500 15.600 12 15.600C14.500 15.600 16.600 14 16.600 11C16.600 7 13 6.500 12 9Z"/>
+        <path fill="{INK}" d="M6.500 9H11.500V9.600H12.500V9H17.500C17.500 11.600 16.600 12.800 15 12.800C13.500 12.800 12.700 11.800 12.500 10.500H11.500C11.300 11.800 10.500 12.800 9 12.800C7.400 12.800 6.500 11.600 6.500 9Z"/>
+        <path fill="{CORAL}" d="M12 11.800C13.500 12 15 13 15.300 13.700C14 14.500 13 14.700 12 14.700C11 14.700 10 14.500 8.700 13.700C9 13 10.500 12 12 11.800Z"/>"""
     else:
         fill = color if name in ("play", "stop") else "none"
         shapes = f'<path d="{ICONS[name]}" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="{fill}"/>'
     return f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">{shapes}</svg>'.encode()
 
 
-def coastline():
-    """A fixed sunset composition. All coordinates live in a 1040 by 300 view."""
-    rnd = random.Random(305)
-    out = ['''<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="300" viewBox="0 0 1040 300">
-    <defs>
-    <linearGradient id="sky" x2="0" y2="1">
-      <stop stop-color="#4f4089"/><stop offset=".23" stop-color="#a463a7"/>
-      <stop offset=".47" stop-color="#f38891"/><stop offset=".7" stop-color="#ffbf89"/><stop offset="1" stop-color="#f86792"/>
-    </linearGradient>
-    <radialGradient id="halo"><stop stop-color="#ffd882" stop-opacity=".85"/><stop offset="1" stop-color="#ff976b" stop-opacity="0"/></radialGradient>
-    <linearGradient id="sea" x2="0" y2="1">
-      <stop stop-color="#ea7791"/><stop offset=".38" stop-color="#9b609c"/><stop offset="1" stop-color="#2a345d"/>
-    </linearGradient>
-    <linearGradient id="veil"><stop stop-color="#121527" stop-opacity=".95"/><stop offset=".30" stop-color="#211b3c" stop-opacity=".77"/><stop offset=".55" stop-color="#382044" stop-opacity=".06"/><stop offset="1" stop-color="#2b1d44" stop-opacity=".03"/></linearGradient>
-    <linearGradient id="sun" x2="0" y2="1"><stop stop-color="#fff3ba"/><stop offset="1" stop-color="#ffb063"/></linearGradient>
-    </defs><rect width="1040" height="300" fill="url(#sky)"/>
-    <ellipse cx="695" cy="156" rx="286" ry="226" fill="url(#halo)"/>
-    <circle cx="695" cy="146" r="88" fill="url(#sun)"/>''']
-    def path(d, color, opacity=1):
-        out.append(f'<path d="{d}" fill="{color}" opacity="{opacity}"/>')
+# Block capitals with cut corners, 100 units high: advance width and outline.
+LETTERS = {
+    "V": (72, "M0 0H25L37 62 49 0H74L52 100H22Z"),
+    "I": (30, "M2 0H27V100H2Z"),
+    "C": (66, "M14 0H50L63 13V36H39V22H26V78H39V63H63V87L50 100H14L1 87V13Z"),
+    "T": (62, "M0 0H61V23H43V100H18V23H0Z"),
+    "O": (67, "M14 0H51L64 13V87L51 100H14L1 87V13Z M26 22V78H39V22Z"),
+    "R": (67, "M2 0H51L64 13V47L54 56 66 100H41L32 60H27V100H2Z M27 21V41H39V21Z"),
+    "Y": (68, "M0 0H25L35 35 45 0H70L47 61V100H22V61Z"),
+    "U": (67, "M1 0H26V78H39V0H64V87L51 100H14L1 87Z"),
+    "X": (71, "M1 0H27L36 29 45 0H71L50 49 72 100H46L36 69 26 100H0L22 49Z"),
+}
+
+
+def lettering(lines):
+    """Slanted wordmark; lines of (text, colour). Returns the SVG and its aspect ratio."""
+    out, width = [], 0
+    for row, (text, color) in enumerate(lines):
+        x = 0
+        for ch in text:
+            advance, d = LETTERS[ch]
+            out.append(f'<path transform="translate({x} {row * 112})" d="{d}" fill="{color}" fill-rule="evenodd"/>')
+            x += advance + 4
+        width = max(width, x)
+    height = 112 * len(lines) - 12
+    lean = height * .14
+    total = width + lean
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total:.1f} {height}">'
+           f'<g transform="matrix(1 0 -.14 1 {lean:.1f} 0)">{"".join(out)}</g></svg>')
+    return svg.encode(), total / height
+
+
+def poster():
+    """Tux on the seafront, drawn in a 1200 by 640 view. The left half stays dark for text."""
+    rnd = random.Random(41)
+    out = [f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640"><defs>
+    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#0a2630"/><stop offset=".55" stop-color="#17616a"/><stop offset="1" stop-color="#ff8a5c"/></linearGradient>
+    <linearGradient id="sea" x2="0" y2="1"><stop stop-color="#1b6a70"/><stop offset="1" stop-color="#08222b"/></linearGradient>
+    <linearGradient id="lens" x2="0" y2="1"><stop stop-color="#0b2a34"/><stop offset=".42" stop-color="#1c7079"/><stop offset=".66" stop-color="{CORAL}"/><stop offset="1" stop-color="{SUN}"/></linearGradient>
+    <linearGradient id="rim" x2="1" y2="0"><stop stop-color="{SUN}"/><stop offset=".1" stop-color="{CORAL}" stop-opacity=".55"/><stop offset=".2" stop-color="{INK}" stop-opacity="0"/></linearGradient>
+    <linearGradient id="dark"><stop stop-color="{INK}" stop-opacity=".94"/><stop offset=".34" stop-color="{INK}" stop-opacity=".66"/><stop offset=".6" stop-color="{INK}" stop-opacity="0"/></linearGradient>
+    <linearGradient id="floor" x2="0" y2="1"><stop offset=".55" stop-color="{INK}" stop-opacity="0"/><stop offset="1" stop-color="{INK}" stop-opacity=".9"/></linearGradient>
+    </defs><rect width="1200" height="640" fill="url(#sky)"/>''']
+
+    def path(d, color, extra=""):
+        out.append(f'<path d="{d}" fill="{color}" {extra}/>')
 
     def box(x, y, w, h, color, opacity=1):
         out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{color}" opacity="{opacity}"/>')
 
-    for y in range(110, 189, 10):
-        half = math.sqrt(88**2 - (y-146)**2)
-        box(695-half, y, 2*half, (y-89)/21, "#ff9d79", .8)
-    for _ in range(30):
-        x, y = rnd.randrange(360, 1050), rnd.randrange(18, 152)
-        w = rnd.randint(28, 186)
-        h = rnd.choice([1, 2, 4, 6])
-        path(f"M{x} {y} l{w} -2 -{w//3} -1 -{w//6} -{h}Z", "#ffd2ae", .32)
-    for x, y in ((574, 58), (605, 48), (596, 68), (794, 95)):
-        path(f"M{x-9} {y-2}q7 -1 9 3q4 -6 11 -5q-7 1 -11 8q-4 -5 -9 -6", "#42254d")
-    # Two depth planes, a varied roofline and reflected west-facing glass.
-    for depth, color in enumerate(("#a75680", "#55396e")):
-        x = 170
-        while x < 1050:
-            w = rnd.randint(8, 24) if not depth else rnd.randint(13, 30)
-            h = rnd.randint(10, 52)
-            if 592 < x < 770:
-                h = rnd.randint(5, 20)
-            elif 422 < x < 567 or 808 < x < 940:
-                h += rnd.randint(14, 70)
-            y = 201-h
-            box(x, y, w, h, color)
-            box(x+w-4, y, 4, h, "#eb848b", .55)
-            if rnd.random() < .53:
-                box(x+3, y-5, w-7, 6, color)
-                box(x+4, y-rnd.randrange(7, 23), 1, 23, color)
-            if depth:
-                for wy in range(y+5, 195, 6):
-                    for wx in range(x+2, x+w-5, 5):
-                        if rnd.random() < .45:
-                            box(wx, wy, 2.8, 1.4, rnd.choice(("#ffa990", "#b487ac", "#ef928c")), .74)
-            x += w+1
-    for x, y, w in [(398, 102, 29), (464, 61, 33), (514, 98, 21), (544, 126, 28), (834, 64, 28), (875, 101, 34)]:
-        path(f"M{x} 201V{y+8}l{w-9} -8h9V201Z", "#35294f")
-        box(x+w-6, y, 6, 201-y, "#754275")
-        for j in range(y+12, 193, 5):
-            box(x+3, j, w-12, 1.3, "#e78989" if rnd.random() < .36 else "#735179")
-        box(x+w-2, y-12, 1, 17, "#332647")
-        box(x+w-2, y-13, 1.6, 2, "#fff6b8")
-    box(0, 199, 1040, 101, "url(#sea)")
-    for _ in range(420):
-        x, y = rnd.uniform(240, 1040), rnd.uniform(200, 300)
-        warm = abs(x-695) < rnd.randint(14, 87)
-        box(x, y, rnd.uniform(1, 32), rnd.uniform(.45, 1.8),
-            rnd.choice(("#ffd99c", "#ffae85")) if warm else rnd.choice(("#544782", "#ef92a0", "#4d4977")), rnd.uniform(.26, .92))
-    # A low causeway with an offset cable-stayed span.
-    path("M180 199Q366 197 505 185T791 189L1040 196V204L780 195Q652 181 500 191T180 205Z", "#2c274c")
-    for x in range(330, 960, 33):
-        y = 190+int(abs(x-622)*.036)
-        box(x, y-3, 5, max(3, 208-y), "#32284e")
-        box(x-3, y+1, 11, 3, "#32284e")
-    for x in (560, 622):
-        path(f"M{x-3} 203L{x-1} 142H{x+1}L{x+4} 203Z", "#372747")
-        for offset in range(9, 52, 9):
-            for sign in (-1, 1):
-                out.append(f'<path d="M{x} {142+(52-offset)*.56}L{x+offset*sign} {187 if x==560 else 185}" stroke="#413052" stroke-width=".92"/>')
-    for x in range(370, 950, 17):
-        y = 185+int(abs(x-622)*.036)
-        box(x, y-5, .9, 7, "#392c50")
-        box(x, y-6, 2, 1.4, "#ffe09b")
-    path("M706 243L873 241L746 246L833 248L722 247Z", "#ffe4c1", .68)
-    path("M664 236L722 238L713 244H677Z M682 236L696 229H707L713 238Z", "#282444")
-    path("M687 235L697 230H704L708 236Z", "#ffa996")
-    # Wind-bent palms. Each leaf has a curved spine and split leaflets.
-    def palm(x, y, h, lean, color, size=1):
-        out.append(f'<g transform="translate({x} {y}) scale({size})">')
-        path(f"M-10 0 Q{lean*.18} {-h*.58} {lean-3} {-h}L{lean+4} {-h}Q{lean*.2+12} {-h*.58} 10 0Z", color)
-        for i, angle in enumerate([-3.52,-3.18,-2.8,-2.42,-1.96,-1.47,-.98,-.55,-.24,.15,.65]):
-            length=rnd.uniform(59,128)
-            if i in (0,10): length*=.68
-            bend = rnd.uniform(32,76)
-            def point(t):
-                return (lean+length*math.cos(angle)*t, -h+length*math.sin(angle)*t+bend*t*t)
-            out.append(f'<path d="M{lean} {-h}q{math.cos(angle)*length*.5} {math.sin(angle)*length*.5} {math.cos(angle)*length} {math.sin(angle)*length+bend}" stroke="{color}" stroke-width="2.4" fill="none"/>')
-            for n in range(22):
-                t=n/23
-                a,b=point(t)
-                c,d=point(min(t+.105,1))
-                ln=(1-t*.87)*rnd.uniform(12,30)
-                for side in (-1,1):
-                    dx=math.cos(angle)*ln*.63-side*math.sin(angle)*ln*.52
-                    dy=ln*.74+side*math.cos(angle)*ln*.44
-                    path(f"M{a:.1f} {b:.1f}q{dx*.74:.1f} {dy*.23:.1f} {dx:.1f} {dy:.1f}L{c:.1f} {d:.1f}Z",color)
-        out.append('</g>')
-    palm(1060, 282, 225, -65, "#272043", .73)
-    palm(853, 277, 239, -54, "#1c1c37", .59)
-    path("M0 254Q120 222 353 269Q380 275 395 278L389 281L425 283L408 287L466 296L503 300H0Z M699 300Q801 270 868 260Q953 241 1040 246V300Z", "#16172d")
-    palm(949, 302, 241, -76, "#13152c", 1.02)
-    palm(1048, 305, 242, -57, "#14162f", .90)
-    for _ in range(90):
-        x = rnd.randrange(794,1066)
-        y = 290-(x-794)*.21
-        path(f"M{x} {y+8}l{rnd.randrange(-25,20)} -{rnd.randrange(10,34)} 18 34Z", "#16172d")
-    box(0,0,1040,300,"url(#veil)")
+    for r, color in ((300, "#d9705a"), (252, "#ff7d55"), (204, "#ff9e4d"), (156, SUN)):
+        out.append(f'<circle cx="870" cy="262" r="{r}" fill="{color}"/>')
+    # A row of seafront hotels: stepped roofs, fins and lit window bands.
+    x = 250
+    while x < 1200:
+        w, h = rnd.randint(46, 92), rnd.randint(46, 150)
+        y = 430 - h
+        box(x, y, w, h, SEA)
+        box(x + 8, y - 9, w - 16, 9, SEA)
+        box(x + w // 2 - 5, y - 28, 10, 28, "#ff7d55" if rnd.random() < .5 else SEA)
+        for wy in range(y + 12, 420, 13):
+            if rnd.random() < .78:
+                cut = rnd.randint(0, 2) * 10
+                box(x + 8, wy, w - 16 - cut, 4, "#ffd98a", round(rnd.uniform(.35, .95), 2))
+        x += w + rnd.choice((0, 0, 5, 16))
+    box(0, 430, 1200, 210, "url(#sea)")
+    for _ in range(120):
+        y = rnd.uniform(436, 636)
+        near = rnd.random() < .6
+        w = rnd.uniform(16, 90) * (y - 380) / 150
+        mid = 870 + rnd.gauss(0, 120) if near else rnd.uniform(200, 1200)
+        box(round(mid - w / 2), round(y), round(w), round(1 + (y - 430) / 60, 1), "#ffb45a" if near else "#3f9a9b", round(rnd.uniform(.25, .8), 2))
+    # Tux.
+    body = ("M870 62C752 62 700 156 700 262C700 330 712 384 684 428C628 470 588 552 572 640H1168C1152 552 1112 470 1056 428"
+            "C1028 384 1040 330 1040 262C1040 156 988 62 870 62Z")
+    path(body, INK)
+    path(body, "url(#rim)")
+    path("M870 206C848 146 738 152 734 262C731 346 790 398 870 404C950 398 1009 346 1006 262C1002 152 892 146 870 206Z", CREAM)
+    path("M752 430Q870 500 988 430L1020 640H720Z", CREAM)
+    # The holiday shirt, open at the front.
+    left = "M690 424C630 470 588 552 572 640H826C800 560 770 490 748 424Z"
+    half = [f'<path d="{left}" fill="{CORAL}"/>']
+    for px, py, turn, size in ((664, 532, -24, .95), (716, 480, 35, .8), (742, 582, 10, 1), (632, 612, 40, .9), (690, 640, -50, .9), (800, 636, 40, .7)):
+        half.append(f'<g transform="translate({px} {py}) rotate({turn}) scale({size})">')
+        for angle in (-64, -32, 0, 32, 64):
+            half.append(f'<path transform="rotate({angle})" d="M0 4C-9 -14 -8 -34 0 -50C8 -34 9 -14 0 4Z" fill="{CREAM if size > .85 else SUN}"/>')
+        half.append("</g>")
+    half.append('<path d="M700 408L752 420L782 520L728 498L712 526L668 446Z" fill="#d8432f"/>')
+    out.extend(half)
+    out.append('<g transform="matrix(-1 0 0 1 1740 0)">' + "".join(half) + "</g>")
+    # Beak, then the aviators with the seafront in them.
+    path("M806 344C834 392 906 392 934 344Z", "#d9791a")
+    path("M870 280C908 284 950 318 958 340C926 356 898 362 870 363C842 362 814 356 782 340C790 318 832 284 870 280Z", SUN)
+    path("M870 280C884 282 898 288 910 296C892 300 848 300 830 296C842 288 856 282 870 280Z", "#ffe08a")
+    lens = "M734 224H848C858 224 862 232 860 246C854 300 828 326 794 324C754 321 730 280 728 240C728 229 730 224 734 224Z"
+    glass = [f'<path d="{lens}" fill="url(#lens)"/>',
+             f'<path d="M720 286V270H744V256H756V270H770V262H790V250H796V262H812V274H834V264H848V286H870V292H720Z" fill="{INK}" opacity=".85"/>',
+             '<path d="M762 230H790L766 304Q752 292 744 274Z M800 230H809L784 315L776 311Z" fill="#fff" opacity=".2"/>',
+             f'<path d="{lens}" fill="none" stroke="{INK}" stroke-width="9"/><path d="{lens}" fill="none" stroke="#ffd76b" stroke-width="3.5"/>',
+             '<path d="M730 232L702 222" stroke="#ffd76b" stroke-width="5"/>']
+    out.extend(glass)
+    out.append('<g transform="matrix(-1 0 0 1 1740 0)">' + "".join(glass) + "</g>")
+    out.append('<path d="M852 226H888M858 244Q870 238 882 244" stroke="#ffd76b" stroke-width="5" fill="none"/>')
+    box(0, 0, 1200, 640, "url(#dark)")
+    box(0, 0, 1200, 640, "url(#floor)")
     out.append("</svg>")
     return "".join(out).encode()

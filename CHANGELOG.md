@@ -2,6 +2,19 @@
 
 All notable changes to **VIctory-Tux** are documented in this file.
 
+## [v0.9.0-nightly.20261225.4] - 2026-12-25
+
+Linux gameplay is unverified. The shader cache is rebuilt once after this update. Please [compare two runs](docs/NIGHTLY.md#compare-the-shaders) on Radeon or GeForce.
+
+- One adaptive screen shadow program that the translator refused now translates on Radeon and GeForce. All 2,682 compute programs of the tested pack pass DXIL validation in both modes.
+- On Radeon, arithmetic repeated in sibling branches of the light probe ray setup is computed once, and negated branch conditions are simplified.
+- On Radeon, group barriers no longer wait for buffer writes in programs that cannot have made any. On GeForce this is opt-in with `VICTORY_SHADER_OPT=959`.
+- Redesigned the launcher: original poster artwork and lettering, tabs along the top, flat settings pages and a launch bar on every page.
+- Added `--previous-shaders` and a launcher switch that restore the Nightly 03 translation in a separate cache.
+- Added `--keep-targets` and a launcher switch that ask the driver to move textures out of VRAM before render targets.
+- Offline shader translation now applies the same per-program rules as the runtime.
+- Removed cache key entries for switches that no longer exist.
+
 ## [v0.9.0-nightly.20261225.3] - 2026-12-25
 
 Linux gameplay is unverified. Please [compare two runs](docs/NIGHTLY.md#test-one-change-at-a-time) on Radeon or GeForce and report regressions.

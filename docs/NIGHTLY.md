@@ -1,6 +1,47 @@
 # 0.9.0 nightly · December 25, 2026
 
-## Nightly 03 needs Linux testers
+## Nightly 04: shaders for Radeon and GeForce
+
+No game has been run with this build on Linux, and no performance gain has been measured. The checks below cover the translated code. Please [report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) either way.
+
+The translator changed, so the shader cache is built again on the first launch. Finish a warm-up run before recording.
+
+### What changed
+
+| Change | Radeon | GeForce | Turn off with |
+| --- | --- | --- | --- |
+| An adaptive screen shadow program translates instead of being refused | on | on | `VICTORY_ONE_WAVE_FORMS=0` |
+| Values that sibling branches compute again are computed once, before the branch | on | not used | `VICTORY_RADEON_PASSES=0` |
+| Branches on a negated condition swap their targets instead | on | not used | `VICTORY_RADEON_PASSES=0` |
+| Group barriers drop the buffer fence where no buffer access can come first | on | opt-in, `VICTORY_SHADER_OPT=959` | `VICTORY_RADEON_PASSES=0` |
+
+The branch change is a workaround as well as a clean-up. Its author found that AMD's Windows compiler mishandled the negated form in the shadow tile classifier on an RX 7800 XT and the scene lost direct sunlight. If sunlight is missing on your Radeon under Linux, please report it with your Mesa version.
+
+Value placement targets `CS_ScreenProbes_ActivateRays`, the program that prepares light probe rays. Its original authors measured 0.72 ms falling below 0.12 ms on an RX 7900 GRE under Windows. That is their result for their runtime. It says nothing yet about Tux or the Linux drivers.
+
+The barrier change is opt-in on GeForce because an older barrier pass once hung an RTX card under vkd3d-proton. This is a different and narrower pass, but Tux has no test of it on GeForce. If you can afford a possible GPU hang, try it and tell me what happened.
+
+### Compare the shaders
+
+`--previous-shaders` restores the Nightly 03 translation. It keeps a separate cache, so warm up both before recording. The Safe profile always uses the previous translation.
+
+```bash
+bash linux/play.sh balanced --no-fg --bench --previous-shaders
+bash linux/play.sh balanced --no-fg --bench
+python3 tools/report.py second.csv --baseline first.csv --last 120
+```
+
+Test `--keep-targets` separately. It sets the highest residency priority on render targets and frequently used buffers. vkd3d-proton passes this to the driver only where the Vulkan driver supports pageable device memory, so it may do nothing on your system. When VRAM is short, textures may arrive later.
+
+### What was checked
+
+* All 2,682 compute programs of the tested pack translate and pass DXIL validation with 64-lane and 32-lane host settings. Nightly 03 refused one of them.
+* Compared with the previous translation, 134 of those programs change on Radeon and 3 on GeForce, plus the one that used to be refused.
+* In a sample of 1,917 graphics programs, 7 pixel programs change on Radeon and none on GeForce. Three mesh programs in the sample exceed an output size limit of the validator, as they did before.
+* The host driver created pipelines on an RX 6800 under Windows for every compute program that the Radeon changes touch.
+* A new test runs the repaired wave form on the GPU with 64-lane and 32-lane waves and compares every lane with the expected count.
+
+## Nightly 03: pacing and Wine memory
 
 I no longer have my original Fedora and RTX 2060 SUPER machine. I can check the build, launcher, timers, data formats and memory tests here. I still need Linux users to check startup, frame delivery and stability under Proton. Please [report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) or [describe a launch failure](https://github.com/itzwayago/VIctory-Tux/issues/new?template=bug-report.yml). No performance gain has been measured for this build.
 
@@ -70,6 +111,9 @@ bash tests/linux/nightly.sh
 The Windows CI job also checks selected GPU, memory and scheduling tests. Software adapter parity checks are conditional on adapter availability. Neither test suite exercises a game, a real Linux driver stack or a complete Proton session.
 
 ## Source notes
+
+* [VODKA RDNA](https://git.gtahub.st/VGLALALA/vodka-rdna), VGLALALA and contributors · GPL-3.0-or-later. Shared value placement from revision e7a7645, by Neutralepflaume, JonasGMorsch, soothad and conewaffler ([Larp PR 6596](https://github.com/larpcity/larp/pull/6596), SKUZA's VODKA). Branch condition clean-up from revision 6b35050, originally iceboerg00/larp-amd 5414ec2. Tux adds a check that takes a placement back if it keeps more values alive.
+* Darner, trustno1-coder · GPL-3.0-or-later. Lighter group barriers from revision 6a86c2e2 and wave-wide forms after revision c763783c. Tux extends the forms to 32-lane programs, which is what the shadow program needs on GeForce.
 
 * [VODKA 0.9.2, SKUZA and contributors](https://git.gtahub.st/github/git.vodka.build--skuza--vodka/src/commit/330ec3044bb28214297d22537148ecd81efd78fd) · GPL-3.0-or-later. Adapted the split deadline to the VIctory queue and host presenter, and the runner selection to Tux's local CachyOS paths. Both experimental runtime options are opt-in here.
 * The Wine reservation change follows timsan's VODKA PR 23, credited there to [jfm1894's LarpCity PR 6330](https://github.com/larpcity/larp/pull/6330). Tux keeps its own commit and file-backed paths.

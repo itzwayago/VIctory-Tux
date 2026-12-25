@@ -3364,3 +3364,69 @@ fn a_counted_dispatch_keeps_the_meetings_as_they_were() {
     let plain = in_the_pair_form(&native, &p, &wide);
     assert!(plain.root_uavs.contains(&super::SLOT_PAIR_MISSES));
 }
+
+/// Lanes outside EXEC in a mask read as a number, where one host wave is the console's wave: inside
+/// `if (t < s0)` the lanes count the complement of `(t >> 1) < s1`, which holds every lane that is
+/// not in the branch too. Refused per lane, the whole translation takes the branch wave-wide, and
+/// every thread stores the console's count (1000 where no lane went in).
+#[test]
+fn a_mask_with_lanes_elsewhere_translates_where_one_host_wave_is_the_consoles() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for wave64 in [true, false] {
+        let threads = if wave64 { 64u32 } else { 32 };
+        let by_width = |b64: u32, b32: u32| if wave64 { b64 } else { b32 };
+        let words = [
+            0x3410_0082, // v_lshlrev_b32 v8, 2, v0: thread t's byte address
+            0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
+            0xBE87_03FF,
+            1000,                               // s_mov_b32 s7, 1000
+            0x7D88_0000,                        // v_cmp_gt_u32 vcc, s0, v0
+            by_width(0xBE8C_246A, 0xBE8C_3C6A), // s_and_saveexec s12, vcc
+            0xBF88_0003,                        // s_cbranch_execz past the count
+            0x7D88_0C01,                        // v_cmp_gt_u32 vcc, s1, v6
+            by_width(0xBE8E_086A, 0xBE8E_076A), // s_not s14, vcc
+            by_width(0xBE87_100E, 0xBE87_0F0E), // s_bcnt1_i32 s7, s14
+            by_width(0xBEFE_040C, 0xBEFE_030C), // s_mov exec, s12
+            0x7E00_0207,                        // v_mov_b32 v0, s7
+            0xE070_1000,
+            0x8002_0008, // buffer_store_dword v0, v8, s[8:11], 0 offen
+        ];
+        let native = native_of(&words, wave64, threads);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        lower::take_needs();
+        let per_lane = lowered_on(&native, &p, &HashSet::new(), 64);
+        assert!(
+            matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE),
+            "wave64 {wave64}: {:?}",
+            per_lane.err()
+        );
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::Container::parse(&bytes).expect("container");
+        let was = lower::TEST_HOST_WAVE.replace(Some(64));
+        let shader = super::emit(&c, &native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        let shader = shader.unwrap_or_else(|e| panic!("wave64 {wave64}: {e}"));
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+        }
+        // (a card without waves of that size does not take the program)
+        if Host::new(false).is_ok_and(|host| host.compute_pipeline(&shader).is_err()) {
+            eprintln!("the hardware device does not take waves of {threads}; not run");
+            continue;
+        }
+        for (s0, s1) in [(threads, 5u32), (20, 4), (20, 40), (1, 0), (1, 1), (0, 3)] {
+            let Some(out) = run_on_card(&shader, threads, &[s0, s1], false) else { return };
+            let count = threads - (0..threads).filter(|t| *t < s0 && t >> 1 < s1).count() as u32;
+            let want = if s0 == 0 { 1000 } else { count };
+            assert!(
+                out[0][..threads as usize].iter().all(|&d| d == want),
+                "wave64 {wave64}, ({s0}, {s1}): {want} wanted, {:?}",
+                &out[0][..threads as usize]
+            );
+        }
+        eprintln!("ran on the hardware device: waves of {threads}");
+    }
+}

@@ -56,6 +56,8 @@
 #   --fps=N                 Target 30, 40, 45, 50, 60, 72, 90, 120 or off (--fps60 still works)
 #   --split-pacing          Share a fixed deadline with direct Present (experimental, FG off)
 #   --wine-reserved-pages   Commit anonymous Wine physical pages on demand (experimental)
+#   --previous-shaders      Translate shaders as Nightly 03 did (separate cache, for comparisons)
+#   --keep-targets          Ask the driver to move textures out of VRAM before render targets (experimental)
 #   --dry-run               Print resolved paths and environment without launching
 #   -h, --help              Show this help and exit
 
@@ -121,6 +123,7 @@ RT_ON=0
 FPS_CAP=""
 PACE=""
 RESERVE_PAGES=""
+OLD_SHADERS=""
 DRY_RUN=0
 BENCH=0
 
@@ -215,6 +218,10 @@ for arg in "$@"; do
     --no-split-pacing) PACE=0 ;;
     --wine-reserved-pages) RESERVE_PAGES=1 ;;
     --no-wine-reserved-pages) RESERVE_PAGES=0 ;;
+    --previous-shaders) OLD_SHADERS=1 ;;
+    --no-previous-shaders) OLD_SHADERS=0 ;;
+    --keep-targets) export VICTORY_RESIDENCY_HIGH=1 ;;
+    --no-keep-targets) export VICTORY_RESIDENCY_HIGH=0 ;;
     --dry-run) DRY_RUN=1 ;;
     --bench) BENCH=1 ;;
     --gpu-detile) export VICTORY_GPU_DETILE=1 ;;
@@ -638,8 +645,14 @@ else
   unset VICTORY_FSR_FRAMEGEN VICTORY_FRAMEGEN VICTORY_FRAMEGEN_X VICTORY_FRAMEGEN_ROOM_RESERVE
 fi
 
+# The safe profile and --previous-shaders leave out the translator changes of Nightly 04.
+if [[ "$OLD_SHADERS" == 1 || ( -z "$OLD_SHADERS" && "$PRESET" == safe ) ]]; then
+  export VICTORY_SHADER_OPT=447 VICTORY_ONE_WAVE_FORMS=0 VICTORY_RADEON_PASSES=0
+fi
+
 # Authoritative VIctory-NVIDIA v2026.11.29.05 settings + Linux 8 GB fixes
 if [ "$PRESET" = "safe" ]; then
+  export VICTORY_RESIDENCY_HIGH=0
   export VICTORY_GPU_DETILE=0 VICTORY_STAGING_GUARD=0 VICTORY_PRESENT_GATE=0 VICTORY_WINE_RESERVED_PAGES=0
   d VICTORY_THIN 0
   d VICTORY_RELAY 1
@@ -1043,6 +1056,7 @@ fi
 if [ "$DRY_RUN" = 1 ]; then
   echo "=== DRY RUN ==="
   echo "Nightly: $(cat "$SCRIPT_DIR/version.txt") | BENCH=$BENCH | STAGING_GUARD=${VICTORY_STAGING_GUARD:-0} | GPU_DETILE=${VICTORY_GPU_DETILE:-0}"
+  echo "Shaders:           OPT=${VICTORY_SHADER_OPT:-default} | ONE_WAVE=${VICTORY_ONE_WAVE_FORMS:-1} | RADEON=${VICTORY_RADEON_PASSES:-1} | KEEP_TARGETS=${VICTORY_RESIDENCY_HIGH:-0}"
   echo "Pacing:            TITLE_FPS=${VICTORY_TITLE_FPS:-default} | INTERVAL_MS=${VICTORY_FRAME_INTERVAL_MS:-default} | SPLIT=${VICTORY_PRESENT_GATE:-0} | WINE_RESERVE=${VICTORY_WINE_RESERVED_PAGES:-0}"
   echo "Action / Profile:  $ACTION | $PRESET (console=$CONSOLE_MODE, gamescope=$USE_GAMESCOPE, gamemode=$USE_GAMEMODE, mangohud=$USE_MANGOHUD)"
   echo "GPU / BAR1:        $GPU_DESC -> $GPU_PROFILE (VRAM=${DETECTED_VRAM_MB} MiB, BAR1=${DETECTED_BAR1_MB:-0} MiB)"
