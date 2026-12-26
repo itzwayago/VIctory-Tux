@@ -2,24 +2,24 @@
 
 **Linux / Proton compatibility runtime for Xbox Series titles.** Run your own supported game files with Wine, vkd3d-proton and a Vulkan driver.
 
-[Stable 0.8.0](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.8.0) · [0.9.0 nightly](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.9.0-nightly.20261225.4) · [Testers wanted](https://github.com/itzwayago/VIctory-Tux/issues/3) · [Benchmark report](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) · [Report a bug](https://github.com/itzwayago/VIctory-Tux/issues/new?template=bug-report.yml)
+[Stable 0.8.0](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.8.0) · [0.10.0 nightly](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.10.0-nightly.20261225.5) · [Testers wanted](https://github.com/itzwayago/VIctory-Tux/issues/3) · [Benchmark report](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) · [Report a bug](https://github.com/itzwayago/VIctory-Tux/issues/new?template=bug-report.yml)
 
-![The Nightly 04 launcher with Tux in aviators on the Play page](https://github.com/itzwayago/VIctory-Tux/releases/download/v0.9.0-nightly.20261225.4/VIctory-Tux-04-Play.png)
+![The VIctory-Tux launcher with Tux in aviators on the Play page](https://github.com/itzwayago/VIctory-Tux/releases/download/v0.9.0-nightly.20261225.4/VIctory-Tux-04-Play.png)
 
-## Nightly 04: Radeon shaders and a new launcher
+## Nightly 05: a new engine for Radeon and GeForce
 
-A screen shadow shader that Tux used to refuse now translates on Radeon and GeForce. Radeon also gets its own shader passes, ported from VODKA RDNA, Darner and Larp. The launcher has been redesigned and keeps the launch button on every page.
+Tux now has a second engine, based on Vodka Continued. It covers Radeon and GeForce and supports ray tracing, DLSS, FSR and frame generation. Ray tracing code is found and translated on your PC, so the package contains no shaders from the game. The previous runtime is still included as the classic engine, one switch away in the launcher.
 
-## Help test 0.9.0 on Linux
+## Help test 0.10.0 on Linux
 
-I no longer have the Fedora and RTX 2060 SUPER setup I used for the November releases. The new build passes its automated checks, but I haven't tested gameplay under Proton. I'd like to hear from Radeon and GeForce users, and from anyone with 8 GB of VRAM, a Steam Deck or an Intel Arc card.
+I no longer have the Fedora and RTX 2060 SUPER setup I used for the November releases. The new build passes its automated checks, but I haven't run a game with it and have no FPS numbers yet. I'd like to hear from Radeon and GeForce users, and from anyone with 8 GB of VRAM, a Steam Deck or an Intel Arc card.
 
 Try a short drive with frame generation off, then [leave a comment in the testing thread](https://github.com/itzwayago/VIctory-Tux/issues/3). A failed launch is useful feedback too.
 
 | Choose a build | What you get |
 | --- | --- |
 | [Stable 0.8.0](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.8.0) | The November release, Linux launcher and original 8 GB profiles. The setup guide below applies to this branch. |
-| [Nightly 04](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.9.0-nightly.20261225.4) | A separate portable package with the new shader translation, launcher and local frame reports. Use a fresh directory. |
+| [Nightly 05](https://github.com/itzwayago/VIctory-Tux/releases/tag/v0.10.0-nightly.20261225.5) | A separate portable package with both engines, the new launcher and local frame reports. Use a fresh directory. |
 
 [Testing instructions](https://github.com/itzwayago/VIctory-Tux/blob/nightly/2026-12-25/docs/NIGHTLY.md) · [Linux guide](docs/LINUX_GUIDE.md) · [Stable changelog](CHANGELOG.md) · [Credits](CREDITS.md) · [License](LICENSE) · [Russian guide](README.ru.md)
 
