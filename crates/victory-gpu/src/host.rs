@@ -14470,13 +14470,14 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
-        self.present_placed(texture, state, overlay, [crate::compose::Placement::WHOLE; 2], frame, video)
+        self.present_placed(texture, state, overlay, [crate::compose::Placement::WHOLE; 2], frame, video, None)
     }
 
     /// [`Host::present_planes`] with each plane's source rectangle and place
     /// on the screen (`placement`: the base plane's, the overlay's). A base
     /// plane shown whole with no overlay is copied as it is; anything else
     /// is drawn by the composer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn present_placed(
         &self,
         texture: &ID3D12Resource,
@@ -14485,6 +14486,7 @@ impl Host {
         placement: [crate::compose::Placement; 2],
         frame: u64,
         video: bool,
+        gate: Option<crate::frame::cadence::Gate>,
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -14535,7 +14537,7 @@ impl Host {
             let made = if composer_aside_on() {
                 let Some(made) = composer_aside(format) else {
                     drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    return self.present_placed(texture, state_u32, None, [crate::compose::Placement::WHOLE; 2], frame, video, gate);
                 };
                 made
             } else {
@@ -14547,7 +14549,7 @@ impl Host {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    return self.present_placed(texture, state_u32, None, [crate::compose::Placement::WHOLE; 2], frame, video, gate);
                 }
             }
         }
@@ -14591,7 +14593,7 @@ impl Host {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     // The mutex goes back first: the fallback present locks it again.
                     drop(presentation);
-                    return self.present_planes(texture, state_u32, None, frame, video);
+                    return self.present_placed(texture, state_u32, None, [crate::compose::Placement::WHOLE; 2], frame, video, gate);
                 }
             }
         }
@@ -14674,7 +14676,7 @@ impl Host {
                         // The mutex goes back first: the fallback present locks it again.
                         drop(presentation);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame, video);
+                        return self.present_placed(texture, state_u32, None, [crate::compose::Placement::WHOLE; 2], frame, video, gate);
                     }
                     // Once for two planes, once for one plane placed.
                     static ONCE: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
@@ -14898,6 +14900,7 @@ impl Host {
                 },
                 video,
             );
+            let arrival = gate.and_then(crate::frame::cadence::Gate::arrive);
             let called = crate::streamline::present_called(&presenting);
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             let mut retry = None;
@@ -14912,6 +14915,9 @@ impl Host {
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
             }
             crate::streamline::present_returned(called);
+            if let Some(arrival) = arrival {
+                arrival.finish(retry.unwrap_or(shown.0) == 0);
+            }
             crate::streamline::present_ends(presenting);
             crate::streamline::fsr::presented(&p.swap_chain, frame);
             showing.next("the frame meter");

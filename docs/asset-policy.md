@@ -32,7 +32,14 @@ exactly these tables and they cannot be derived, so they ship with VIctory
 by the project owner's decision (2026-11-23), entered as an exception in
 `xtask/src/policy.rs`. They are part of the format, not our work, and the
 repository's licence does not cover them. Nothing else of this kind is
-accepted.
+accepted. The Tux engine has the same file at
+`engine/crates/larp-formats/src/bcpack/bcpack-tables.bin`.
+
+The engine also contains unmodified open source libraries
+(`engine/third-party`, D3D12 Memory Allocator, NVIDIA Image Scaling) and the
+Outfit typeface. Their licences are beside them. The policy check allows C
+sources only in those folders and still refuses binaries there. Replacement
+shaders derived from a title, which related projects ship, are not accepted.
 
 ## Where data lives
 

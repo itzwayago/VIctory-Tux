@@ -274,6 +274,11 @@ thread_local! {
     pub(super) static CLAMPED_MESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether the program being translated on this thread ([`with_program`]) is `hash`.
+pub(in crate::emit) fn is_program(hash: &str) -> bool {
+    PROGRAM.with(|p| *p.borrow() == hash)
+}
+
 /// How many LDS accesses of the program being translated on this thread ([`with_program`]) were
 /// held to the size its header gives, so far.
 pub fn lds_clamped() -> u32 {

@@ -588,6 +588,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 // Instructions that read a lane mask (not EXEC implicitly, not a lane's
 // bit) as a number.
 mod analysis;
+pub(super) use analysis::is_program;
 pub use analysis::with_program;
 pub use analysis::{lds_clamped, lds_clamped_mesh};
 pub(super) use analysis::last_resort_wanted;
@@ -868,6 +869,11 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host's shaders run on AMD RDNA hardware, whatever `VICTORY_RDNA_FLOAT` says.
+pub(super) fn on_rdna() -> bool {
+    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
@@ -915,6 +921,13 @@ pub(super) fn host_max_wave() -> u32 {
         return lanes;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a console wave of a compute program is one host wave here: a wave32 program's always
+/// is, a wave64 program's on a host of 64-lane waves (AMD). Not for a folded program, which has
+/// forms of its own.
+pub(super) fn one_wave_host(wave64: bool) -> bool {
+    !FOLDED.get() && (!wave64 || host_max_wave() >= 64)
 }
 
 #[cfg(test)]
@@ -3804,8 +3817,21 @@ impl<'a> Lower<'a> {
         let made = self.def_block.get(&lo).copied();
         let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
             || self.every_lane.as_ref().is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
-        if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
+        // So it is where one host wave is the console's wave (nothing to exchange): in a block
+        // every lane runs, the host wave's own ballot holds every lane.
+        let one_wave = one_wave_host(self.x.native.wave64)
+            && self.s.wave_size == Some(if self.x.native.wave64 { 64 } else { 32 })
+            && self.exchange.is_none()
+            && self.halves.is_none()
+            && !self.local;
+        let active = self.x.st.active.contains(&lo);
+        let whole = whole
+            || one_wave
+                && !active
+                && made.is_none_or(|b| all_lane_blocks(self.x.st).is_some_and(|all| all.get(b).copied().unwrap_or(false)));
+        if !active && !whole {
+            // (one host wave to the console's: the branches around it taken wave-wide, `widen`)
+            if one_wave || self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
             return Err(MASK_ELSEWHERE);

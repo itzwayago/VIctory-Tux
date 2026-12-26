@@ -823,6 +823,19 @@ struct Section {
     committed: Box<[std::sync::atomic::AtomicU64]>,
 }
 
+// VODKA 0.9.2 / LarpCity #6330: avoid a committed placeholder exposing
+// zero bytes to a concurrent reader while Wine replaces a physical view.
+// Tux already has a per-page commit path. File-backed sections never use it.
+fn page_section_flags(file_backed: bool, wine: bool, reserve_on_wine: bool) -> u32 {
+    if file_backed {
+        0
+    } else if wine && !reserve_on_wine {
+        SEC_COMMIT
+    } else {
+        SEC_RESERVE
+    }
+}
+
 impl Section {
     fn new(size: usize, pages: usize, dir: Option<&Path>) -> io::Result<Self> {
         let backing = if let Some(dir) = dir {
@@ -849,16 +862,10 @@ impl Section {
         } else {
             None
         };
-        // Wine already implements a committed pagefile section as a sparse
-        // file. On Windows, reserve pagefile-backed sections until mapped.
-        // A real file mapping takes neither SEC_COMMIT nor SEC_RESERVE.
-        let flags = if backing.is_some() {
-            0
-        } else if on_wine() {
-            SEC_COMMIT
-        } else {
-            SEC_RESERVE
-        };
+        static WINE_RESERVE: LazyLock<bool> = LazyLock::new(|| {
+            std::env::var_os("VICTORY_WINE_RESERVED_PAGES").is_some_and(|s| s == "1")
+        });
+        let flags = page_section_flags(backing.is_some(), on_wine(), *WINE_RESERVE);
         // SAFETY: an unnamed section of our file, or the system pagefile as
         // before. The File remains owned by this Section on success.
         let handle = unsafe {
@@ -2785,9 +2792,7 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
 
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
-        return true; // sections are committed whole there
-    }
+    // Only SEC_RESERVE callers enter here, including opted-in Wine sections.
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return true;
@@ -3884,6 +3889,18 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wine_reserved_pages_leave_sparse_files_and_native_sections_unchanged() {
+        for reserve in [false, true] {
+            for wine in [false, true] {
+                assert_eq!(page_section_flags(true, wine, reserve), 0);
+            }
+            assert_eq!(page_section_flags(false, false, reserve), SEC_RESERVE);
+        }
+        assert_eq!(page_section_flags(false, true, false), SEC_COMMIT);
+        assert_eq!(page_section_flags(false, true, true), SEC_RESERVE);
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.

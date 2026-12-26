@@ -91,3 +91,11 @@ Thumbs.db
 
 __pycache__/
 *.pyc
+
+# Linux runtime settings, saves and captures
+/runtime/
+/mutant-runtime/
+
+# The Tux engine is a workspace of its own.
+/engine/target/
+!/engine/crates/larp-formats/src/bcpack/bcpack-tables.bin

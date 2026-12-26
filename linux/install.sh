@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-command installer for VIctory-Tux on Linux.
-# Downloads the latest victory.exe release binary, fetches official FSR 3.1 /
+# Downloads the release binaries (victory-tux.exe and victory.exe), fetches official FSR 3.1 /
 # DLSS SDK DLLs into <runtime>/bin, verifies Proton & d3dcompiler_47, and
 # registers a desktop application shortcut for the graphical launcher.
 #
@@ -11,13 +11,13 @@
 # Options:
 #   --runtime=PATH        Runtime directory (default: <repo>/runtime or $VICTORY_RUNTIME_DIR)
 #   --repo-dir=PATH       Target clone directory when run via curl | bash (~/.local/share/victory-tux)
-#   --tag=latest|vX.Y.Z   Release tag to download victory.exe from (default: latest)
+#   --tag=latest|vX.Y.Z   Release tag (defaults to linux/version.txt)
 #   --upscalers=MODE      Upscaler SDKs to fetch: all, fsr, dlss (default: all)
 #   --skip-upscalers      Skip fetching FSR/DLSS SDK DLLs
-#   --skip-exe            Keep existing victory.exe instead of downloading a release binary
+#   --skip-exe            Keep the installed executables instead of downloading a release
 #   --desktop-only        Only create/refresh ~/.local/share/applications/victory-tux.desktop
 #   --no-desktop          Do not create a .desktop shortcut
-#   --no-winetricks       Do not attempt winetricks d3dcompiler_47 installation
+#   --no-winetricks       Do not fetch d3dcompiler_47 (Windows SDK or winetricks)
 #   --dry-run             Show resolved paths and planned steps without making changes
 #   -h, --help            Show this help
 
@@ -26,7 +26,7 @@ set -euo pipefail
 REPO_URL="https://github.com/itzwayago/VIctory-Tux"
 INSTALL_REPO_DIR="${VICTORY_INSTALL_DIR:-$HOME/.local/share/victory-tux}"
 RUNTIME_DIR="${VICTORY_RUNTIME_DIR:-}"
-RELEASE_TAG="latest"
+RELEASE_TAG=""
 UPSCALER_MODE="all"
 SKIP_UPSCALERS=0
 SKIP_EXE=0
@@ -72,15 +72,24 @@ if [ -z "$SCRIPT_DIR" ] || [ ! -f "$SCRIPT_DIR/play.sh" ] || [ ! -f "$SCRIPT_DIR
     echo "DRY_RUN: would clone $REPO_URL.git into $INSTALL_REPO_DIR and run linux/install.sh"
     exit 0
   fi
-  if [ -d "$INSTALL_REPO_DIR/.git" ]; then
+  if [ -e "$INSTALL_REPO_DIR/.git" ]; then
     echo "  ok (existing clone) $INSTALL_REPO_DIR"
   else
     mkdir -p "$(dirname -- "$INSTALL_REPO_DIR")"
-    git clone --depth 1 "$REPO_URL.git" "$INSTALL_REPO_DIR"
+    if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != latest ]]; then
+      git clone --depth 1 --branch "$RELEASE_TAG" "$REPO_URL.git" "$INSTALL_REPO_DIR"
+    else
+      git clone --depth 1 "$REPO_URL.git" "$INSTALL_REPO_DIR"
+    fi
   fi
   exec "$INSTALL_REPO_DIR/linux/install.sh" "$@"
 fi
 
+RELEASE_TAG="${RELEASE_TAG:-$(cat "$SCRIPT_DIR/version.txt")}"
+if [[ ! "$RELEASE_TAG" =~ ^(latest|v[0-9][0-9A-Za-z.-]*)$ ]]; then
+  echo "Invalid release tag." >&2
+  exit 2
+fi
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 WORKSPACE_ROOT="$(cd -- "$REPO_ROOT/.." && pwd -P)"
 
@@ -125,37 +134,7 @@ EOF
 }
 
 find_proton() {
-  local roots=(
-    "$HOME/.steam/steam/steamapps/common"
-    "$HOME/.local/share/Steam/steamapps/common"
-    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common"
-    "$HOME/.steam/root/compatibilitytools.d"
-    "$HOME/.local/share/Steam/compatibilitytools.d"
-    "/usr/share/steam/compatibilitytools.d"
-  )
-  local candidates=(
-    "Proton - Experimental"
-    "Proton Hotfix"
-    "Proton 10.0"
-    "Proton 9.0"
-  )
-  for root in "${roots[@]}"; do
-    [ -d "$root" ] || continue
-    for name in "${candidates[@]}"; do
-      if [ -x "$root/$name/proton" ]; then
-        echo "$root/$name"
-        return 0
-      fi
-    done
-    local ge
-    for ge in "$root"/GE-Proton* "$root"/Proton*; do
-      if [ -x "$ge/proton" ]; then
-        echo "$ge"
-        return 0
-      fi
-    done
-  done
-  return 1
+  python3 -B "$SCRIPT_DIR/proton_runner.py" "$REPO_ROOT" "${VICTORY_PROTON_DIR:-auto}"
 }
 
 echo "VIctory-Tux Linux Installer"
@@ -164,7 +143,7 @@ echo "  Runtime: $RUNTIME_DIR"
 echo "  Release: $RELEASE_TAG"
 
 if [ "$DRY_RUN" = "1" ]; then
-  echo "  Steps:   create runtime dirs, download victory.exe (skip=$SKIP_EXE), upscalers=$UPSCALER_MODE (skip=$SKIP_UPSCALERS), desktop (skip=$NO_DESKTOP)"
+  echo "  Steps:   create runtime dirs, download victory-tux.exe and victory.exe (skip=$SKIP_EXE), upscalers=$UPSCALER_MODE (skip=$SKIP_UPSCALERS), desktop (skip=$NO_DESKTOP)"
   exit 0
 fi
 
@@ -173,32 +152,52 @@ if [ "$DESKTOP_ONLY" = "1" ]; then
   exit 0
 fi
 
+command -v python3 >/dev/null || { echo "The launcher and save backups require Python 3." >&2; exit 1; }
 mkdir -p "$RUNTIME_DIR/bin" "$RUNTIME_DIR/pfx" "$RUNTIME_DIR/data" "$RUNTIME_DIR/logs" "$RUNTIME_DIR/cache"
 
 if [ "$SKIP_EXE" = "0" ]; then
   command -v curl >/dev/null 2>&1 || { echo "Error: curl is required." >&2; exit 1; }
-  if [ "$RELEASE_TAG" = "latest" ]; then
-    EXE_URL="$REPO_URL/releases/latest/download/victory.exe"
-  else
-    EXE_URL="$REPO_URL/releases/download/$RELEASE_TAG/victory.exe"
-  fi
-  echo "==> Downloading victory.exe ($RELEASE_TAG)"
-  TMP_EXE="$(mktemp "$RUNTIME_DIR/bin/.victory.exe.XXXXXX")"
-  if ! curl --fail --location --proto '=https' --tlsv1.2 --progress-bar "$EXE_URL" -o "$TMP_EXE"; then
-    rm -f "$TMP_EXE"
-    echo "Error: failed to download $EXE_URL" >&2
-    exit 1
-  fi
-  if [ "$(head -c 2 "$TMP_EXE")" != "MZ" ]; then
-    rm -f "$TMP_EXE"
-    echo "Error: downloaded file is not a valid Windows PE executable." >&2
-    exit 1
-  fi
-  mv -f "$TMP_EXE" "$RUNTIME_DIR/bin/victory.exe"
-  chmod +x "$RUNTIME_DIR/bin/victory.exe"
-  echo "  ok victory.exe -> $RUNTIME_DIR/bin/victory.exe"
+  # Both files are downloaded and checked before either is replaced, so the engines match.
+  STAGE="$(mktemp -d "$RUNTIME_DIR/bin/.download.XXXXXX")"
+  trap 'rm -r -- "$STAGE"' EXIT
+  EXES=(victory-tux.exe victory.exe)
+  for exe in "${EXES[@]}"; do
+    if [ "$RELEASE_TAG" = "latest" ]; then
+      EXE_URL="$REPO_URL/releases/latest/download/$exe"
+    else
+      EXE_URL="$REPO_URL/releases/download/$RELEASE_TAG/$exe"
+    fi
+    echo "==> Downloading $exe ($RELEASE_TAG)"
+    if ! curl --fail --location --proto '=https' --tlsv1.2 --progress-bar "$EXE_URL" -o "$STAGE/$exe"; then
+      if [[ "$exe" == victory-tux.exe && "$RELEASE_TAG" != *-nightly.* ]]; then
+        echo "  note: $RELEASE_TAG has no Tux engine. Start games with --engine=classic."
+        rm -f -- "$STAGE/$exe"
+        continue
+      fi
+      echo "Error: failed to download $EXE_URL" >&2
+      exit 1
+    fi
+    if [ "$(head -c 2 "$STAGE/$exe")" != "MZ" ]; then
+      echo "Error: $exe is not a valid Windows PE executable." >&2
+      exit 1
+    fi
+    if [[ "$RELEASE_TAG" == *-nightly.* ]]; then
+      curl -fsSL --proto '=https' --proto-redir '=https' "$EXE_URL.sha256" -o "$STAGE/sha256"
+      read -r expected name < "$STAGE/sha256"
+      if [[ "$name" != "$exe" || ! "$expected" =~ ^[0-9a-f]{64}$ || "$(sha256sum < "$STAGE/$exe" | cut -d' ' -f1)" != "$expected" ]]; then
+        echo "SHA-256 mismatch for $exe. The installed version is unchanged." >&2
+        exit 1
+      fi
+    fi
+  done
+  for exe in "${EXES[@]}"; do
+    [ -f "$STAGE/$exe" ] || continue
+    chmod +x "$STAGE/$exe"
+    mv -f "$STAGE/$exe" "$RUNTIME_DIR/bin/$exe"
+    echo "  ok $exe -> $RUNTIME_DIR/bin/$exe"
+  done
 else
-  echo "==> Skipping victory.exe download (--skip-exe)"
+  echo "==> Skipping the executables (--skip-exe)"
 fi
 
 if [ "$SKIP_UPSCALERS" = "0" ]; then
@@ -209,11 +208,15 @@ else
 fi
 
 echo "==> Checking Proton & d3dcompiler_47"
+if [ "$NO_WINETRICKS" = "0" ] && command -v cabextract >/dev/null 2>&1; then
+  "$SCRIPT_DIR/fetch-compiler.sh" "--dest=$RUNTIME_DIR/bin" ||
+    echo "  warn: the shader compiler was not fetched. Run linux/fetch-compiler.sh again later."
+fi
 if PROTON_FOUND="$(find_proton)"; then
   echo "  ok Proton: $PROTON_FOUND"
 else
   echo "  warn: No Steam Proton / GE-Proton found in standard directories."
-  echo "        Install Proton Experimental via Steam, or set PROTON_PATH when launching."
+  echo "        Install Proton Experimental via Steam, or set VICTORY_PROTON_DIR when launching."
 fi
 
 D3D_FOUND=""
@@ -235,12 +238,11 @@ elif [ "$NO_WINETRICKS" = "0" ] && command -v winetricks >/dev/null 2>&1 && [ -d
   fi
 else
   echo "  note: d3dcompiler_47.dll not yet present in bin/ or pfx/."
-  echo "        If shader translation asks for it on first launch, run:"
-  echo "        WINEPREFIX=\"$RUNTIME_DIR/pfx\" winetricks -q d3dcompiler_47"
+  echo "        Install cabextract, then run: $SCRIPT_DIR/fetch-compiler.sh --dest=$RUNTIME_DIR/bin"
 fi
 
 echo "==> Checking host tools"
-for tool in python3 gamescope mangohud vulkaninfo nvidia-smi; do
+for tool in gamescope mangohud vulkaninfo nvidia-smi; do
   if command -v "$tool" >/dev/null 2>&1; then
     echo "  ok $tool"
   else
@@ -265,4 +267,4 @@ fi
 echo ""
 echo "Done! Next steps:"
 echo "  1) Launch GUI:  $SCRIPT_DIR/launcher.sh"
-echo "  2) Or CLI run:  VICTORY_GAME_DIR=/path/to/game VICTORY_RUNTIME_DIR=$RUNTIME_DIR $SCRIPT_DIR/play.sh framegen"
+echo "  2) Or CLI run:  VICTORY_GAME_DIR=/path/to/game VICTORY_RUNTIME_DIR=$RUNTIME_DIR $SCRIPT_DIR/play.sh balanced"

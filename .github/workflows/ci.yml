@@ -40,8 +40,79 @@ jobs:
       - name: Core crate tests
         run: cargo test -p victory-formats -p victory-shader -p victory-pipeline --locked
 
-      - name: Shell script syntax check
-        run: bash -n linux/play.sh linux/build.sh linux/fetch-tables.sh linux/fetch-upscalers.sh linux/install.sh linux/launcher.sh
+      - name: Check scripts and offline installation
+        run: |
+          for f in linux/*.sh linux/wineserver/*.sh scripts/*.sh tests/linux/*.sh; do
+            bash -n "$f"
+          done
+          bash tests/linux/nightly.sh
 
-      - name: Python tooling syntax check
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile tools/bench_parse.py tools/test_helper.py linux/victory-launcher.py
+      - name: Test launcher and frame reports
+        run: |
+          python3 -m py_compile tools/bench_parse.py tools/test_helper.py linux/*.py tools/report.py
+          python3 -B tests/linux/test_nightly.py
+
+  launcher:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Qt for the headless launcher tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 fonts-dejavu-core
+          python -m pip install PySide6-Essentials==6.12.1
+      - name: Test navigation, settings, process handling and CSV reports
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -B tests/linux/test_launcher_qt.py
+          python -B linux/victory-launcher.py --screenshot-out "$RUNNER_TEMP/launcher.png"
+          test -s "$RUNNER_TEMP/launcher.png"
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test memory, scheduling, textures and frame capture
+        run: |
+          cargo test --locked -p victory-gpu -p victory-hle --lib -- frame:: queue::tests:: wine_reserved_pages physical_pages_map_alias_and_unmap pages_mapped_again_hold_what_they_held page_windows_cover_one_run_in_place file_backed_pages_alias_data gpudetile:: upload:: cores:: memguard:: residency:: host::frame_log:: streamline::fsr:: pool::tests:: catchup staging_budget
+      - name: Build the Proton executable and check its version
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          cargo build --locked --release -p victory
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tag = (Get-Content linux/version.txt -Raw).Trim().TrimStart('v')
+          if ((& .\target\release\victory.exe --version) -ne "victory $tag") { throw "The executable and launcher versions differ" }
+
+  tux-engine:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: Test the translator, file formats and command line
+        run: cargo test --locked -p larp-shader -p larp-formats -p larp-core -p larp
+      - name: Build the Proton executable and check its version
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          CARGO_PROFILE_RELEASE_LTO: "off"
+        run: |
+          cargo build --locked --release -p larp
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tag = (Get-Content ../linux/version.txt -Raw).Trim().TrimStart('v')
+          $version = (& .\target\release\victory-tux.exe --version | Out-String).Trim()
+          if ($version -notlike "*$tag*") { throw "The executable reports '$version', the launcher expects $tag" }

@@ -2,7 +2,7 @@
 # Unified Linux launcher for VIctory-Tux (Proton/Wine + vkd3d-proton + gamemode + optional gamescope).
 # Synced with VIctory-NVIDIA v2026.11.29.05 settings + Linux/Proton 8 GB NVIDIA OOM protections.
 # Supports automatic GPU/VRAM/BAR1 detection, NVIDIA DLSS SR/FG, AMD FSR 3 Frame Generation 2x,
-# F1 in-game settings menu & F3 stats HUD integration, Mouse & Keyboard (bindings.ini), and shader preload.
+# the in-game settings menu, Mouse & Keyboard (bindings.ini), and shader preload.
 #
 # Usage:
 #   ./linux/play.sh [balanced|framegen|perf|fast|perf720|turbo|1440p|series-x|sharp|safe] [options]
@@ -15,24 +15,33 @@
 #   1440p / series-x /sharp -- Series X, 2560x1440 out, DLSS Quality (for 12-24 GB GPUs)
 #   safe                    -- Conservative fallback (VICTORY_THIN=0, CARD_STEPS=0, WC_NO_BACK=0, upscalers off)
 #
+# Engines:
+#   --engine=tux (default)  Ray tracing on NVIDIA and AMD, DLSS, FSR, frame generation (victory-tux.exe)
+#   --engine=classic        The runtime of Nightly 04 and earlier (victory.exe)
+#   Options marked * exist only in the classic engine. The Tux engine ignores them.
+#
 # Options:
+#   --no-rt                 Tux engine only: turn ray tracing off (some interiors may look wrong)
+#   --simple-loops          Tux engine only: simpler shader loops, for drivers that hang or crash
 #   --dlss[=MODE]           NVIDIA DLSS SR: quality (default), balanced, performance, ultraperformance, dlaa, off
 #   --dlss-preset=PRESET    DLSS preset: auto, k, j, m, l (default left unset)
 #   --fsr[=MODE]            Title FidelityFX path on Series S (VICTORY_FSR_PATH=1) or PC FSR on Series X
-#   --pc-fsr                Force PC FidelityFX (VICTORY_PC_FSR=1) instead of Streamline/DLSS
+# * --pc-fsr                Force PC FidelityFX (VICTORY_PC_FSR=1) instead of Streamline/DLSS
 #   --fg / --no-fg          Enable/disable 2x Frame Generation (auto-selects FSR 3 on RTX 20/30, DLSS-G on RTX 40/50)
 #   --fg-type=TYPE          auto (default), fsr, dlss
 #   --fg-x=N                Frame generation multiplier: 2 (default), 3, 4
-#   --face-fix              Keep compute 02384a60fda6f2d0 enabled (only leave out 731a39171b568298)
-#   --pool-small            Opt in to VICTORY_POOL_SMALL=1 (off by default to avoid tree flicker)
-#   --sampled-evict         Opt in to VICTORY_SAMPLED_EVICT=1 (off by default to avoid foliage flicker)
-#   --no-skip-rt-dead       Keep dead RT skinning/hair/BVH-trace/GatherCopy passes enabled when RT is off
-#   --skip-probes           Also skip 3 indirect light-probe shaders when --lit is active and --rt is off
+# * --face-fix              Keep compute 02384a60fda6f2d0 enabled (only leave out 731a39171b568298)
+# * --pool-small            Opt in to VICTORY_POOL_SMALL=1 (off by default to avoid tree flicker)
+# * --sampled-evict         Opt in to VICTORY_SAMPLED_EVICT=1 (off by default to avoid foliage flicker)
+# * --no-skip-rt-dead       Keep dead RT skinning/hair/BVH-trace/GatherCopy passes enabled when RT is off
+# * --skip-probes           Also skip 3 indirect light-probe shaders when --lit is active and --rt is off
 #   --sharp-1440p           Enable gamescope FSR scaling (-F fsr --sharpness 3) for 1440p displays
 #   --mnk                   Enable Mouse & Keyboard (VICTORY_MNK=1 + <runtime>/bindings.ini)
 #   --preload               Pre-translate shaders & warm pipeline cache for the title directory, then exit
 #   --clear-shaders         Clear translated shader/pipeline cache via victory.exe clear-shaders, then exit
-#   --gpu=MODE              auto (default), nvidia-8gb, nvidia-12gb, nvidia-16gb, amd
+#   --gpu=MODE              auto, nvidia-8gb, nvidia-12gb, nvidia-16gb, amd, generic
+# * --gpu-detile            Enable experimental GPU texture detiling
+#   --bench                 Write source frame intervals to runtime/logs
 #   --game-dir=PATH         Path to directory containing game_scarlett_master.exe
 #   --runtime=PATH          Runtime directory for pfx/cache/data/logs (default: ./runtime or $VICTORY_RUNTIME_DIR)
 #   --proton=PATH           Proton/Wine directory (must contain files/bin/wine or bin/wine)
@@ -49,9 +58,13 @@
 #   --gamemode              Wrap launch inside gamemoderun after gamescope -- (default: on)
 #   --no-gamemode           Disable gamemoderun
 #   --mangohud              Enable MangoHud overlay (--mangoapp with gamescope)
-#   --lit / --no-lit        Enable/disable ambient fill (default: on, VICTORY_AMBIENT=0.8, AIR=1)
-#   --rt                    Enable title ray tracing (VICTORY_BVH_MISS=0; drops nodxr from VKD3D_CONFIG)
-#   --fps60                 Raise frame interval cap to 60 FPS (VICTORY_FRAME_INTERVAL_MS=16.667)
+# * --lit / --no-lit        Enable/disable ambient fill (default: on, VICTORY_AMBIENT=0.8, AIR=1)
+# * --rt                    Enable title ray tracing (VICTORY_BVH_MISS=0; drops nodxr from VKD3D_CONFIG)
+#   --fps=N                 Target 30, 40, 45, 50, 60, 72, 90, 120 or off (--fps60 still works)
+# * --split-pacing          Share a fixed deadline with direct Present (experimental, FG off)
+# * --wine-reserved-pages   Commit anonymous Wine physical pages on demand (experimental)
+# * --previous-shaders      Translate shaders as Nightly 03 did (separate cache, for comparisons)
+# * --keep-targets          Ask the driver to move textures out of VRAM before render targets (experimental)
 #   --dry-run               Print resolved paths and environment without launching
 #   -h, --help              Show this help and exit
 
@@ -87,6 +100,9 @@ fi
 
 PROTON_INPUT="${VICTORY_PROTON_DIR:-auto}"
 PRESET="balanced"
+ENGINE="${VICTORY_ENGINE:-tux}"
+NO_RT=0
+SIMPLE_LOOPS=0
 GPU_PROFILE="${VICTORY_GPU_PROFILE_MODE:-auto}"
 CONSOLE_MODE="${VICTORY_CONSOLE:-}"
 GAME_DIR="${VICTORY_GAME_DIR:-}"
@@ -114,8 +130,12 @@ MNK_ENABLE=0
 LIT=1
 CLI_LIT_SET=0
 RT_ON=0
-FPS60=0
+FPS_CAP=""
+PACE=""
+RESERVE_PAGES=""
+OLD_SHADERS=""
 DRY_RUN=0
+BENCH=0
 
 USE_GAMESCOPE=""
 GS_FILTER="${VICTORY_GS_FILTER:-linear}"
@@ -133,6 +153,9 @@ for arg in "$@"; do
     balanced|framegen|perf|fast|perf720|turbo|1440p|series-x|sharp|safe)
       PRESET="$arg"
       ;;
+    --engine=*) ENGINE="${arg#*=}" ;;
+    --no-rt) NO_RT=1 ;;
+    --simple-loops) SIMPLE_LOOPS=1 ;;
     --dlss)
       UPSCALER_MODE="dlss"; UPSCALER_PRESET="quality"; CLI_UPSCALER_SET=1
       ;;
@@ -198,15 +221,37 @@ for arg in "$@"; do
     --lit) LIT=1; CLI_LIT_SET=1 ;;
     --no-lit) LIT=0; CLI_LIT_SET=1 ;;
     --rt) RT_ON=1 ;;
-    --fps60) FPS60=1 ;;
+    --fps60) FPS_CAP=60 ;;
+    --fps=*) FPS_CAP="${arg#*=}"
+      case "$FPS_CAP" in
+        30|40|45|50|60|72|90|120|off) ;;
+        *) echo "Invalid FPS target. Choose 30, 40, 45, 50, 60, 72, 90, 120 or off." >&2; exit 2 ;;
+      esac ;;
+    --split-pacing) PACE=1 ;;
+    --no-split-pacing) PACE=0 ;;
+    --wine-reserved-pages) RESERVE_PAGES=1 ;;
+    --no-wine-reserved-pages) RESERVE_PAGES=0 ;;
+    --previous-shaders) OLD_SHADERS=1 ;;
+    --no-previous-shaders) OLD_SHADERS=0 ;;
+    --keep-targets) export VICTORY_RESIDENCY_HIGH=1 ;;
+    --no-keep-targets) export VICTORY_RESIDENCY_HIGH=0 ;;
     --dry-run) DRY_RUN=1 ;;
+    --bench) BENCH=1 ;;
+    --gpu-detile) export VICTORY_GPU_DETILE=1 ;;
+    --no-gpu-detile) export VICTORY_GPU_DETILE=0 ;;
     -h|--help)
-      sed -n '2,56p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) EXTRA_ARGS+=("$arg") ;;
   esac
 done
+
+case "$ENGINE" in
+  tux) EXE_NAME=victory-tux.exe ;;
+  classic) EXE_NAME=victory.exe ;;
+  *) echo "Invalid engine '$ENGINE'. Choose tux or classic." >&2; exit 2 ;;
+esac
 
 case "$UPSCALER_PRESET" in
   quality|balanced|performance|ultraperformance|dlaa) ;;
@@ -243,9 +288,28 @@ if [ "$CLI_FG_SET" = 0 ] && [ "$PRESET" = "framegen" ]; then
   FG_MODE="on"
 fi
 
-# Resolve victory.exe
+# Resolve paths before changing to the executable directory.
+RT="$(realpath -m -- "$RT")"
+if [[ -n "$GAME_DIR" ]]; then GAME_DIR="$(realpath -m -- "$GAME_DIR")"; fi
+if [[ "$BENCH" == 1 && "$ACTION" != run ]]; then
+  echo "Frame capture requires a game session." >&2
+  exit 2
+fi
+
+# Resolve the executable of the chosen engine
 EXE="${VICTORY_EXE:-}"
-if [ -z "$EXE" ]; then
+if [[ "$ENGINE" == tux ]]; then
+  EXE="${VICTORY_TUX_EXE:-}"
+  if [ -z "$EXE" ]; then
+    for exe_cand in \
+      "$RT/bin/victory-tux.exe" \
+      "$REPO_ROOT/engine/target/x86_64-pc-windows-msvc/release/victory-tux.exe" \
+      "$REPO_ROOT/engine/target/release/victory-tux.exe"; do
+      if [ -f "$exe_cand" ]; then EXE="$exe_cand"; break; fi
+    done
+  fi
+fi
+if [ -z "$EXE" ] && [[ "$ENGINE" == classic ]]; then
   for exe_cand in \
     "$RT/bin/victory.exe" \
     "$REPO_ROOT/target/x86_64-pc-windows-msvc/release/victory.exe" \
@@ -258,7 +322,8 @@ if [ -z "$EXE" ]; then
     fi
   done
 fi
-[ -n "$EXE" ] || EXE="$RT/bin/victory.exe"
+[ -n "$EXE" ] || EXE="$RT/bin/$EXE_NAME"
+EXE="$(realpath -m -- "$EXE")"
 
 # Resolve game directory containing game_scarlett_master.exe
 if [ -z "$GAME_DIR" ]; then
@@ -280,24 +345,7 @@ GAME_EXE="$GAME_DIR/game_scarlett_master.exe"
 resolve_proton_root() {
   local spec="$1"
   if [ "$spec" = "auto" ] || [ "$spec" = "v3" ] || [ "$spec" = "nightly" ]; then
-    for cand in \
-      "$BASE/proton-cachyos-nightly" \
-      "$WORKSPACE_ROOT/proton-cachyos-nightly" \
-      "$HOME"/.local/share/Steam/compatibilitytools.d/proton-cachyos* \
-      "$HOME"/.steam/root/compatibilitytools.d/proton-cachyos* \
-      "$HOME"/.local/share/Steam/compatibilitytools.d/GE-Proton* \
-      "$HOME"/.steam/root/compatibilitytools.d/GE-Proton* \
-      "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
-      "$HOME/.steam/steam/steamapps/common/Proton - Experimental" \
-      "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Proton - Experimental" \
-      "$HOME"/.local/share/Steam/steamapps/common/Proton* \
-      "$HOME"/.steam/steam/steamapps/common/Proton*; do
-      if [ -x "$cand/files/bin/wine" ] || [ -x "$cand/bin/wine" ]; then
-        echo "$cand"
-        return 0
-      fi
-    done
-    return 1
+    python3 -B "$SCRIPT_DIR/proton_runner.py" "$BASE" "$spec"
   elif [ "$spec" = "v4-llvm" ] || [ "$spec" = "v4" ]; then
     for cand in "$BASE/proton-cachyos-v4-llvm" "$WORKSPACE_ROOT/proton-cachyos-v4-llvm"; do
       if [ -x "$cand/files/bin/wine" ] || [ -x "$cand/bin/wine" ]; then
@@ -312,6 +360,7 @@ resolve_proton_root() {
 }
 
 PROTON_ROOT="$(resolve_proton_root "$PROTON_INPUT" || true)"
+if [[ -n "$PROTON_ROOT" ]]; then PROTON_ROOT="$(realpath -m -- "$PROTON_ROOT")"; fi
 if [ -n "$PROTON_ROOT" ] && [ -x "$PROTON_ROOT/files/bin/wine" ]; then
   PROTON="$PROTON_ROOT/files"
 else
@@ -325,7 +374,7 @@ fi
   exit 1
 }
 [ -x "$PROTON/bin/wineserver" ] || { echo "Error: wineserver not found in $PROTON/bin" >&2; exit 1; }
-[ -f "$EXE" ] || { echo "Error: victory.exe not found at $EXE (run ./linux/build.sh release first)" >&2; exit 1; }
+[ -f "$EXE" ] || { echo "Error: $EXE_NAME not found at $EXE. Run ./linux/install.sh, or build it with ./linux/build.sh release." >&2; exit 1; }
 if [ "$ACTION" != "clear-shaders" ]; then
   [ -f "$GAME_EXE" ] || {
     echo "Error: title executable not found at $GAME_EXE. Pass --game-dir=/path/to/dump or set VICTORY_GAME_DIR." >&2
@@ -361,42 +410,14 @@ if [ "$USE_MANGOHUD" = 1 ] && ! command -v mangohud >/dev/null 2>&1; then
   USE_MANGOHUD=0
 fi
 
-# Detect GPU vendor, architecture family, VRAM & NVIDIA BAR1 automatically
-GPU_DESC="unknown"
-DETECTED_VRAM_MB=8192
-DETECTED_BAR1_MB=0
-if command -v nvidia-smi >/dev/null 2>&1; then
-  DETECTED_BAR1_MB="$(timeout 3 nvidia-smi -q -d MEMORY 2>/dev/null | awk '/BAR1 Memory Usage/{f=1} f && /Total/{print $3; exit}' || true)"
-  DETECTED_BAR1_MB="$(printf '%s' "${DETECTED_BAR1_MB:-0}" | tr -dc '0-9')"
-  [ -n "$DETECTED_BAR1_MB" ] || DETECTED_BAR1_MB=0
+source "$SCRIPT_DIR/hardware.sh"
+detect_victory_gpu /sys/class/drm
+if [[ "$GPU_PROFILE" == generic ]]; then
+  echo "Using a generic GPU profile without NVIDIA or AMD driver overrides." >&2
 fi
-if command -v nvidia-smi >/dev/null 2>&1 && nv_info="$(timeout 3 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n1)" && [ -n "$nv_info" ]; then
-  GPU_DESC="${nv_info%%,*}"
-  DETECTED_VRAM_MB="$(printf '%s' "${nv_info##*,}" | tr -dc '0-9')"
-  [ -n "$DETECTED_VRAM_MB" ] || DETECTED_VRAM_MB=8192
-  if [ "$GPU_PROFILE" = "auto" ]; then
-    if [ "$DETECTED_VRAM_MB" -le 9000 ]; then
-      GPU_PROFILE="nvidia-8gb"
-    elif [ "$DETECTED_VRAM_MB" -le 13000 ]; then
-      GPU_PROFILE="nvidia-12gb"
-    else
-      GPU_PROFILE="nvidia-16gb"
-    fi
-  fi
-elif [ "$GPU_PROFILE" = "auto" ]; then
-  amd_vram_bytes=0
-  for vfile in /sys/class/drm/card*/device/vendor; do
-    [ -f "$vfile" ] || continue
-    if grep -qi "0x1002" "$vfile"; then
-      vram_f="$(dirname "$vfile")/mem_info_vram_total"
-      [ -f "$vram_f" ] && amd_vram_bytes="$(cat "$vram_f" 2>/dev/null || echo 0)"
-      DETECTED_VRAM_MB="$((amd_vram_bytes / 1024 / 1024))"
-      GPU_DESC="AMD RADV (${DETECTED_VRAM_MB} MiB)"
-      GPU_PROFILE="amd"
-      break
-    fi
-  done
-  [ "$GPU_PROFILE" = "auto" ] && GPU_PROFILE="nvidia-8gb"
+if [[ "$GPU_PROFILE" != nvidia-* && "$PRESET" != safe && ( "$UPSCALER_MODE" == dlss || ( "$FG_MODE" == on && "$FG_TYPE" == dlss ) ) ]]; then
+  echo "DLSS requires an NVIDIA profile. Choose auto or FSR." >&2
+  exit 2
 fi
 
 # Detect physical CPU core count & SMT sibling topology
@@ -406,16 +427,12 @@ if [ -z "$PHYS_CORES" ] || [ "$PHYS_CORES" -lt 1 ]; then
 fi
 
 if [ -z "${WINE_CPU_TOPOLOGY+x}" ]; then
-  topo=$(for c in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do
-    [ -f "$c" ] && cat "$c"
-  done | sort -t, -k1n -u | tr '\n' ',' | sed 's/,$//')
-  case "$topo" in
-    *-*|"") ;;
-    *) export WINE_CPU_TOPOLOGY="$(nproc):$topo" ;;
-  esac
+  victory_cpu_topology /sys/devices/system/cpu "$(nproc)"
 fi
 
-mkdir -p "$RT"/{pfx,cache/vkd3d,cache/nvidia,data,logs,saves-backup}
+if (( ! DRY_RUN )); then
+  mkdir -p "$RT"/{pfx,cache/vkd3d,cache/nvidia,data,logs,saves-backup}
+fi
 
 export PATH="$PROTON/bin:$PATH"
 PATCHED_WS="${PATCHED_WINESERVER:-}"
@@ -487,6 +504,16 @@ export VICTORY_CACHE_DIR="$(wpath "$RT/cache")"
 export VICTORY_DATA_DIR="$(wpath "$RT/data")"
 export VKD3D_SHADER_CACHE_PATH="$(wpath "$RT/cache/vkd3d")"
 
+if [[ "$ENGINE" == tux ]]; then
+  # shellcheck source=linux/engine.sh
+  source "$SCRIPT_DIR/engine.sh"
+  TUX_DATA="$RT/data-tux"
+  TUX_CACHE="$RT/cache/tux"
+  if [[ "$(tux_compiler_state "$D3DC_SRC")" == other ]]; then
+    echo "The shader compiler is not the tested build. If shaders fail to compile, run linux/fetch-compiler.sh." >&2
+  fi
+fi
+
 # Read saved overrides from <runtime>/victory-settings.txt BEFORE applying profile/CLI overrides
 MENU_SETTINGS_FILE="$RT/victory-settings.txt"
 if [ -f "$MENU_SETTINGS_FILE" ]; then
@@ -501,6 +528,7 @@ if [ -f "$MENU_SETTINGS_FILE" ]; then
     k="${k%"${k##*[![:space:]]}"}"
     v="${v#"${v%%[![:space:]]*}"}"
     v="${v%"${v##*[![:space:]]}"}"
+    [[ "$k" =~ ^VICTORY_[A-Z0-9_]+$ ]] || continue
     case "$k" in
       VICTORY_MENU_MNK)
         [ "$v" = "1" ] && MNK_ENABLE=1
@@ -545,7 +573,7 @@ if [ "$CLI_UPSCALER_SET" = 0 ] && [ "$PRESET" != "safe" ]; then
 fi
 
 # Series S DLAA boots into 1920x1080 scene and crashes at start; clamp to quality
-if [ "$CONSOLE_MODE" = "series-s" ] && [ "$UPSCALER_PRESET" = "dlaa" ]; then
+if [ "$ENGINE" = classic ] && [ "$CONSOLE_MODE" = "series-s" ] && [ "$UPSCALER_PRESET" = "dlaa" ]; then
   echo "Warning: dlaa is not supported on series-s at startup; using quality instead." >&2
   UPSCALER_PRESET="quality"
 fi
@@ -574,7 +602,7 @@ if [ "$FG_MODE" = "on" ] && [ "$PRESET" != "safe" ]; then
       exit 1
     fi
     # Upstream FSR 3 FG in Series S/X requires DLSS SR active on NVIDIA (or PC_FSR=1 on Series X)
-    if [[ "$GPU_PROFILE" == nvidia-* ]] && [ -n "$STREAMLINE_DIR" ] && [ "$UPSCALER_MODE" != "dlss" ]; then
+    if [ "$ENGINE" = classic ] && [[ "$GPU_PROFILE" == nvidia-* ]] && [ -n "$STREAMLINE_DIR" ] && [ "$UPSCALER_MODE" != "dlss" ]; then
       UPSCALER_MODE="dlss"
       [ -n "$UPSCALER_PRESET" ] || UPSCALER_PRESET="quality"
     fi
@@ -657,8 +685,15 @@ else
   unset VICTORY_FSR_FRAMEGEN VICTORY_FRAMEGEN VICTORY_FRAMEGEN_X VICTORY_FRAMEGEN_ROOM_RESERVE
 fi
 
+# The safe profile and --previous-shaders leave out the translator changes of Nightly 04.
+if [[ "$OLD_SHADERS" == 1 || ( -z "$OLD_SHADERS" && "$PRESET" == safe ) ]]; then
+  export VICTORY_SHADER_OPT=447 VICTORY_ONE_WAVE_FORMS=0 VICTORY_RADEON_PASSES=0
+fi
+
 # Authoritative VIctory-NVIDIA v2026.11.29.05 settings + Linux 8 GB fixes
 if [ "$PRESET" = "safe" ]; then
+  export VICTORY_RESIDENCY_HIGH=0
+  export VICTORY_GPU_DETILE=0 VICTORY_STAGING_GUARD=0 VICTORY_PRESENT_GATE=0 VICTORY_WINE_RESERVED_PAGES=0
   d VICTORY_THIN 0
   d VICTORY_RELAY 1
   d VICTORY_CARD_STEPS 0
@@ -699,6 +734,7 @@ else
   d VICTORY_RIPE_BLOCKS 0
   d VICTORY_TEXTURE_NO_WAIT 1
   d VICTORY_TEXTURE_CATCHUP 1
+  d VICTORY_STAGING_GUARD 1
   d VICTORY_TEXTURE_STAGE_MS 24
   d VICTORY_LEVELS_ON_DEMAND 0
   d VICTORY_PRELUDE_UPLOADS 1
@@ -779,12 +815,23 @@ else
   d VICTORY_ALLOCATOR_TRIM 1
   d VICTORY_BUDGET_PACK 1
 
-  if [ "$FPS60" = 1 ]; then
-    export VICTORY_FRAME_INTERVAL_MS=16.667
+  # Keep the existing profile unless a cap is explicitly selected. A user
+  # override must change both clocks together, even with saved menu defaults.
+  if [[ "$FPS_CAP" == off ]]; then
+    export VICTORY_FRAME_INTERVAL_MS=0 VICTORY_TITLE_FPS=0
+  elif [[ -n "$FPS_CAP" ]]; then
+    cap_us=$(( (1000000 + FPS_CAP / 2) / FPS_CAP ))
+    printf -v VICTORY_FRAME_INTERVAL_MS '%d.%03d' "$((cap_us / 1000))" "$((cap_us % 1000))"
+    export VICTORY_FRAME_INTERVAL_MS VICTORY_TITLE_FPS="$FPS_CAP"
   else
     d VICTORY_FRAME_INTERVAL_MS 0
+    d VICTORY_TITLE_FPS 59
   fi
-  d VICTORY_TITLE_FPS 59
+  if [[ -n "$RESERVE_PAGES" ]]; then export VICTORY_WINE_RESERVED_PAGES="$RESERVE_PAGES"; fi
+  if [[ -n "$PACE" ]]; then export VICTORY_PRESENT_GATE="$PACE"; fi
+  if [[ "$FG_MODE" == on || "$VICTORY_FRAME_INTERVAL_MS" == 0 ]]; then
+    export VICTORY_PRESENT_GATE=0
+  fi
   d VICTORY_TEARING 1
   d VICTORY_D3D12_DRED faults
 fi
@@ -812,7 +859,7 @@ case "$GPU_PROFILE" in
     d VICTORY_DYNAMIC_SLOTS 393216
     d VICTORY_TEXTURE_ROOM_PERCENT 86
     ;;
-  amd)
+  amd|generic)
     d VICTORY_CARD_BUFFERS_MIN_KB 64
     d VICTORY_PLACED_ORDER 1
     d VICTORY_DYNAMIC_SLOTS 393216
@@ -833,7 +880,7 @@ esac
 if [ "$MNK_ENABLE" = 1 ] || [ "${VICTORY_MNK:-0}" = "1" ]; then
   export VICTORY_MNK=1
   if [ -z "${VICTORY_MNK_BINDINGS+x}" ]; then
-    if [ ! -f "$RT/bindings.ini" ] && [ -f "$REPO_ROOT/bindings.ini" ]; then
+    if [ "$DRY_RUN" = 0 ] && [ ! -f "$RT/bindings.ini" ] && [ -f "$REPO_ROOT/bindings.ini" ]; then
       cp -f "$REPO_ROOT/bindings.ini" "$RT/bindings.ini"
     fi
     if [ -f "$RT/bindings.ini" ]; then
@@ -864,12 +911,19 @@ else
   fi
 fi
 
+if [[ "$ENGINE" == tux ]]; then
+  if [[ "${VICTORY_MNK:-0}" == 1 ]]; then MNK_ENABLE=1; fi
+  tux_engine_env
+fi
+
 # GPU driver / vkd3d-proton environment
 case "$GPU_PROFILE" in
   nvidia-*)
     export DXVK_CONFIG="${DXVK_CONFIG:-dxgi.hideNvidiaGpu = False}"
-    export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains,VK_EXT_descriptor_heap}"
-    if [ "$PRESET" != "safe" ]; then
+    if [ "$ENGINE" = classic ]; then
+      export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains,VK_EXT_descriptor_heap}"
+    fi
+    if [ "$ENGINE" = classic ] && [ "$PRESET" != "safe" ]; then
       NV_VKD3D_BASE="no_staggered_submit,force_static_cbv,memory_allocator_skip_clear,no_descriptor_heap"
       if [ "${DETECTED_BAR1_MB:-0}" -gt 512 ]; then
         NV_VKD3D_BASE="$NV_VKD3D_BASE,no_upload_hvv"
@@ -884,13 +938,13 @@ case "$GPU_PROFILE" in
     export __GL_SHADER_DISK_CACHE=1
     export __GL_SHADER_DISK_CACHE_SIZE=4294967296
     export __GL_SHADER_DISK_CACHE_PATH="$RT/cache/nvidia"
-    if [ "${VICTORY_DLSS:-0}" = "1" ] || [ "${VICTORY_FRAMEGEN:-0}" = "1" ] || [ "$FG_MODE" = "on" ]; then
+    if [ "$ENGINE" = tux ] || [ "${VICTORY_DLSS:-0}" = "1" ] || [ "${VICTORY_FRAMEGEN:-0}" = "1" ] || [ "$FG_MODE" = "on" ]; then
       export DXVK_ENABLE_NVAPI="${DXVK_ENABLE_NVAPI:-1}"
       export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;nvapi64,nvofapi64=n"
     fi
     ;;
   amd)
-    if [ "$PRESET" != "safe" ]; then
+    if [ "$ENGINE" = classic ] && [ "$PRESET" != "safe" ]; then
       export VKD3D_CONFIG="${VKD3D_CONFIG-no_staggered_submit,memory_allocator_skip_clear}"
       export VKD3D_SWAPCHAIN_PRESENT_MODE="${VKD3D_SWAPCHAIN_PRESENT_MODE-IMMEDIATE}"
     fi
@@ -928,7 +982,7 @@ if [ "$DRY_RUN" = 0 ]; then
     dst="$S32/${pair##*:}"
     [ -f "$src" ] && { cmp -s "$src" "$dst" 2>/dev/null || cp -f "$src" "$dst"; }
   done
-  if [[ "$GPU_PROFILE" == nvidia-* ]] && { [ "${VICTORY_DLSS:-0}" = "1" ] || [ "${VICTORY_FRAMEGEN:-0}" = "1" ] || [ "$FG_MODE" = "on" ]; }; then
+  if [[ "$GPU_PROFILE" == nvidia-* ]] && { [ "$ENGINE" = tux ] || [ "${VICTORY_DLSS:-0}" = "1" ] || [ "${VICTORY_FRAMEGEN:-0}" = "1" ] || [ "$FG_MODE" = "on" ]; }; then
     NVAPI_SRC="$PROTON/lib/wine/nvapi/x86_64-windows"
     for dll in nvapi64.dll nvofapi64.dll; do
       [ -f "$NVAPI_SRC/$dll" ] && { cmp -s "$NVAPI_SRC/$dll" "$S32/$dll" 2>/dev/null || cp -f "$NVAPI_SRC/$dll" "$S32/$dll"; }
@@ -972,11 +1026,14 @@ if [ "$USE_GAMESCOPE" = 1 ] && { [ "$GS_OUT" = "auto" ] || [ "$GS_RATE" = "auto"
   [ "$GS_RATE" = "auto" ] && GS_RATE="$DET_HZ"
 fi
 
-case "$ACTION" in
-  preload)
+case "$ENGINE:$ACTION" in
+  tux:preload)
+    WINE_CMD=("$PROTON/bin/wine" "$EXE" prepare-shaders "$(wpath "$GAME_DIR")" --prepare-mode "${TUX_PREPARE_MODE:-full}" "${EXTRA_ARGS[@]}")
+    ;;
+  classic:preload)
     WINE_CMD=("$PROTON/bin/wine" "$EXE" preload "$(wpath "$GAME_DIR")" "${EXTRA_ARGS[@]}")
     ;;
-  clear-shaders)
+  classic:clear-shaders)
     WINE_CMD=("$PROTON/bin/wine" "$EXE" clear-shaders "${EXTRA_ARGS[@]}")
     ;;
   *)
@@ -1046,8 +1103,27 @@ else
   FINAL_CMD=("${INNER_CMD[@]}")
 fi
 
+if [[ "$DRY_RUN" == 1 && "$ENGINE" == tux ]]; then
+  echo "=== DRY RUN ==="
+  echo "Nightly: $(cat "$SCRIPT_DIR/version.txt") | ENGINE=tux | BENCH=$BENCH"
+  echo "Action / Profile:  $ACTION | $PRESET (console=$CONSOLE_MODE, gamescope=$USE_GAMESCOPE, gamemode=$USE_GAMEMODE, mangohud=$USE_MANGOHUD)"
+  echo "GPU / BAR1:        $GPU_DESC -> $GPU_PROFILE (VRAM=${DETECTED_VRAM_MB} MiB, BAR1=${DETECTED_BAR1_MB:-0} MiB)"
+  echo "CPU:               ${PHYS_CORES} physical cores | topology=${WINE_CPU_TOPOLOGY:-auto}"
+  echo "Proton / Binary:   $PROTON | $EXE ($(stat -c %s "$EXE") bytes)"
+  echo "Compiler:          $D3DC_SRC ($(tux_compiler_state "$D3DC_SRC"))"
+  echo "Picture:           RESOLUTION=$LARP_RESOLUTION | UPSCALER=$LARP_UPSCALER | SCALE=${LARP_UPSCALER_SCALE:-default} | FPS=$LARP_FRAME_RATE | RT=${LARP_RT:-on}"
+  echo "Frame Gen:         FG=$LARP_FRAME_GENERATION | TYPE=${LARP_FRAME_GENERATOR:-none}"
+  echo "Environment:"
+  env | grep -E '^(LARP|VKD3D|DXVK|PROTON|WINE)[A-Z0-9_]*=' | sort | sed 's/^/  /'
+  echo "Command:           ${FINAL_CMD[*]}"
+  exit 0
+fi
+
 if [ "$DRY_RUN" = 1 ]; then
   echo "=== DRY RUN ==="
+  echo "Nightly: $(cat "$SCRIPT_DIR/version.txt") | BENCH=$BENCH | STAGING_GUARD=${VICTORY_STAGING_GUARD:-0} | GPU_DETILE=${VICTORY_GPU_DETILE:-0}"
+  echo "Shaders:           OPT=${VICTORY_SHADER_OPT:-default} | ONE_WAVE=${VICTORY_ONE_WAVE_FORMS:-1} | RADEON=${VICTORY_RADEON_PASSES:-1} | KEEP_TARGETS=${VICTORY_RESIDENCY_HIGH:-0}"
+  echo "Pacing:            TITLE_FPS=${VICTORY_TITLE_FPS:-default} | INTERVAL_MS=${VICTORY_FRAME_INTERVAL_MS:-default} | SPLIT=${VICTORY_PRESENT_GATE:-0} | WINE_RESERVE=${VICTORY_WINE_RESERVED_PAGES:-0}"
   echo "Action / Profile:  $ACTION | $PRESET (console=$CONSOLE_MODE, gamescope=$USE_GAMESCOPE, gamemode=$USE_GAMEMODE, mangohud=$USE_MANGOHUD)"
   echo "GPU / BAR1:        $GPU_DESC -> $GPU_PROFILE (VRAM=${DETECTED_VRAM_MB} MiB, BAR1=${DETECTED_BAR1_MB:-0} MiB)"
   echo "CPU:               ${PHYS_CORES} physical cores | topology=${WINE_CPU_TOPOLOGY:-auto} | PIPE_WORKERS=$VICTORY_PIPELINE_WORKERS | LAND_THREADS=$VICTORY_LAND_THREADS"
@@ -1066,15 +1142,37 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
-# Preserve rolling 5-copy backup of user save data (never delete data itself)
-if [ "$ACTION" = "run" ] && [ -d "$RT/data" ] && [ -n "$(ls -A "$RT/data" 2>/dev/null)" ]; then
-  ts="$(date +%Y%m%d-%H%M%S)"
-  cp -a "$RT/data" "$RT/saves-backup/save-$ts"
-  ls -1dt "$RT/saves-backup"/save-* 2>/dev/null | tail -n +6 | xargs -r rm -rf
+if [[ "$ENGINE:$ACTION" == tux:clear-shaders ]]; then
+  # Only the folder this launcher made for the engine. Saves are in $TUX_DATA.
+  if [[ -d "$TUX_CACHE" && ! -L "$TUX_CACHE" ]]; then rm -r -- "$TUX_CACHE"; fi
+  echo "Cleared the shader cache of the Tux engine. The next start builds it again."
+  exit 0
 fi
 
-LOG="$RT/logs/${ACTION}-$(date +%Y%m%d-%H%M%S)-$PRESET.log"
-echo "Launching [action=$ACTION | profile=$PRESET | console=$CONSOLE_MODE | gpu=$GPU_PROFILE | dlss=${VICTORY_DLSS:-0}:${VICTORY_DLSS_MODE:-off} | fg=${RESOLVED_FG_TYPE:-off}]"
+SAVES="$RT/data"
+if [[ "$ENGINE" == tux ]]; then
+  tux_import_saves
+  SAVES="$TUX_DATA"
+fi
+# Rotate only complete backups created by this launcher.
+if [[ "$ACTION" == run && -n "$(ls -A "$SAVES")" ]]; then
+  command -v python3 >/dev/null || { echo "Save backups require Python 3." >&2; exit 1; }
+  python3 "$SCRIPT_DIR/saves.py" "$RT" "${SAVES##*/}"
+fi
+
+RUN_ID="${ACTION}-$(date +%Y%m%d-%H%M%S)-$$-$PRESET"
+LOG="$RT/logs/$RUN_ID.log"
+if (( BENCH )); then
+  CSV="$RT/logs/$RUN_ID.csv"
+  if [[ "$ENGINE" == tux ]]; then
+    CSV="${CSV%.csv}.us"
+    export LARP_FRAMETIMES="$(wpath "$CSV")"
+  else
+    export VICTORY_BENCH_CSV="$(wpath "$CSV")"
+  fi
+  printf 'After quitting, generate the report with\n  python3 %q %q --last 120\n' "$REPO_ROOT/tools/report.py" "$CSV"
+fi
+echo "Launching [engine=$ENGINE | action=$ACTION | profile=$PRESET | console=$CONSOLE_MODE | gpu=$GPU_PROFILE | dlss=${VICTORY_DLSS:-0}:${VICTORY_DLSS_MODE:-off} | fg=${RESOLVED_FG_TYPE:-off}]"
 echo "Log: $LOG"
 
 cd "$(dirname "$EXE")"

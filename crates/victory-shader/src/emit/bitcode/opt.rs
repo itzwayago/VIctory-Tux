@@ -39,6 +39,10 @@
 //!   (`space 3`) read phases bounded by a covering group+TGSM barrier before
 //!   and either a covering barrier or shader return after, with no intervening
 //!   stores, atomics, resource/lane calls, or control-flow edges.
+//! - [`FENCES`]: a group barrier's UAV fence is left out where no lane can have
+//!   touched a UAV before any of the program's fences (`fences.rs`).
+//!
+//! A Radeon host gets two more steps after these ([`Module::for_radeon`]).
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -49,6 +53,9 @@ use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
+
+mod fences;
+mod values;
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -78,14 +85,20 @@ pub const WIDE: u32 = 64;
 pub const LICM: u32 = 128;
 /// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
 pub const BARRIERS: u32 = 256;
+/// The group barriers of a program in which no lane can have read or written a UAV before any
+/// of them ask for no UAV fence (mode 9 in place of 11; `fences.rs`).
+pub const FENCES: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS | FENCES;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=511` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// for it), and [`FENCES`], which a Radeon host adds to [`BARRIERS`]
+/// (`emit/shader.rs`). An earlier pass over barriers hung a GeForce under
+/// vkd3d-proton (`docs/REJECTED.md`), and this one has not run a game there
+/// yet: `VICTORY_SHADER_OPT=959` asks for it.
+pub const DEFAULT: u32 = ALL & !WIDE & !FENCES;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -477,6 +490,10 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+        // (last: a dead read of a UAV holds no fence)
+        if passes & FENCES != 0 {
+            self.drop_idle_uav_fences();
         }
     }
 
@@ -2603,12 +2620,9 @@ impl Module {
         }
     }
 
-    /// [`DEAD`]: keeps the instructions with an effect, the branch
-    /// conditions, and what they read, transitively; the rest leave their
-    /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
-        let effects = self.effects();
-        let reached = self.reached();
+    /// Per instruction: whether it has an effect, decides a branch, or is read by one that does,
+    /// transitively, in the blocks `reached`.
+    fn live_insts(&self, effects: &[Effect], reached: &[bool]) -> Vec<bool> {
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -2624,7 +2638,7 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(&effects, i) {
+                if self.has_effect(effects, i) {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }
@@ -2637,6 +2651,15 @@ impl Module {
                 mark(&mut live, &mut work, v)
             });
         }
+        live
+    }
+
+    /// [`DEAD`]: keeps the instructions with an effect, the branch
+    /// conditions, and what they read, transitively; the rest leave their
+    /// blocks. Blocks no branch reaches are emptied (they are not written).
+    fn drop_dead(&mut self) {
+        let reached = self.reached();
+        let live = self.live_insts(&self.effects(), &reached);
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
                 blk.body.retain(|&i| live[i as usize]);
@@ -2814,15 +2837,15 @@ mod tests {
     use super::*;
 
     /// `main` with one block and a function of each kind of effect.
-    struct Kit {
-        m: Module,
-        b: usize,
-        pure: V,
-        reads: V,
-        writes: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) pure: V,
+        pub(super) reads: V,
+        pub(super) writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();

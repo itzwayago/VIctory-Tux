@@ -5,7 +5,7 @@ Every flag enabled in **VIctory-Tux** must survive live profiling, visual inspec
 | # | Setting / Change | Tested Result | Why Rejected / Superseded |
 |---|---|---|---|
 | 1 | `VICTORY_TABLE_CONSTANTS=1` | GPU hang / black screen | Triggers `Xid 109` GPU hang on NVIDIA via vkd3d-proton. |
-| 2 | `VICTORY_SHADER_OPT=959` (`BARRIERS` bit) | Shader hang / regression | Aggressive barrier elimination introduces data hazards on NVIDIA Vulkan. |
+| 2 | `VICTORY_SHADER_OPT=959` (`BARRIERS` bit) | Shader hang / regression | Aggressive barrier elimination introduces data hazards on NVIDIA Vulkan. This was the November numbering, where bit 512 removed adjacent barriers. Since Nightly 04 bit 512 is a different pass that only lightens a barrier. It has not been tested in a game on NVIDIA, so it stays opt-in there. |
 | 3 | `VICTORY_SHADER_OPT=1983` / `3007` | Visual artifacts / miscompiles | Unsafe DXIL fast-math and typed-load narrowing break character geometry. |
 | 4 | Forced Wave64 lists (`3c1f8bd`) | Immediate `Xid 109` / `DeviceLost` | Exceeds VGPR/scheduler safety on NVIDIA when forced blindly; replaced by upstream's hybrid `VICTORY_WAVE_FOLDED` selector (`v2026.11.29.03`). |
 | 5 | `VKD3D_CONFIG=...,single_queue` | `~ -9%` FPS, `+5 ms` GPU wait | Unnecessarily serializes async copy/compute and graphics queues on `vkd3d-proton`. |

@@ -2,6 +2,64 @@
 
 All notable changes to **VIctory-Tux** are documented in this file.
 
+## [v0.10.0-nightly.20261225.5] - 2026-12-25
+
+No game has been run with this build and nothing about its speed has been measured. Please [report a run](docs/NIGHTLY.md#nightly-05-the-tux-engine), including one that fails to start.
+
+- Added the Tux engine, based on Vodka Continued 1.0.2, for GeForce and Radeon. It is the default. The runtime of Nightly 04 stays available with `--engine=classic` or in the launcher under Graphics.
+- Ray tracing works from programs translated on your PC. Tux finds the ray traversal in each program and turns it into a DXIL inline ray query, so no replacement shaders are included.
+- The Tux engine has its own saves, shader cache and key bindings. The first start copies the classic saves and leaves the originals alone.
+- Added `--no-rt`, `--simple-loops` and launcher switches for them.
+- `--bench` records exact frame times in both engines, and reports compare them with each other.
+- Added `linux/fetch-compiler.sh`, which fetches the tested shader compiler from Microsoft and checks it. The installer uses it when cabextract is installed.
+- The installer checks both executables before replacing either.
+
+## [v0.9.0-nightly.20261225.4] - 2026-12-25
+
+Linux gameplay is unverified. The shader cache is rebuilt once after this update. Please [compare two runs](docs/NIGHTLY.md#compare-the-shaders) on Radeon or GeForce.
+
+- One adaptive screen shadow program that the translator refused now translates on Radeon and GeForce. All 2,682 compute programs of the tested pack pass DXIL validation in both modes.
+- On Radeon, arithmetic repeated in sibling branches of the light probe ray setup is computed once, and negated branch conditions are simplified.
+- On Radeon, group barriers no longer wait for buffer writes in programs that cannot have made any. On GeForce this is opt-in with `VICTORY_SHADER_OPT=959`.
+- Redesigned the launcher: original poster artwork and lettering, tabs along the top, flat settings pages and a launch bar on every page.
+- Added `--previous-shaders` and a launcher switch that restore the Nightly 03 translation in a separate cache.
+- Added `--keep-targets` and a launcher switch that ask the driver to move textures out of VRAM before render targets.
+- Offline shader translation now applies the same per-program rules as the runtime.
+- Removed cache key entries for switches that no longer exist.
+
+## [v0.9.0-nightly.20261225.3] - 2026-12-25
+
+Linux gameplay is unverified. Please [compare two runs](docs/NIGHTLY.md#test-one-change-at-a-time) on Radeon or GeForce and report regressions.
+
+- Added opt-in split frame pacing for capped direct presents and a separate Wine memory reservation experiment.
+- Added eight FPS targets and an uncapped setting. The 60 FPS setting used to leave the title at 59.
+- Added local A/B reports for Tux CSV and LARP microsecond captures, including FPS, 1% low and P99 deltas.
+- Shared automatic Proton selection across the GUI, installer and play script. Kept manual overrides.
+- Added timer, queue, memory, runner selection and cross-format tests.
+
+## [v0.9.0-nightly.20261225.2] - 2026-12-25
+
+Launcher only. The runtime and performance settings in play.sh are unchanged.
+
+- Replaced the single settings window with six keyboard-accessible pages and a compact sidebar.
+- Added a hand-drawn vector coastline, profile cards and synchronized quick settings.
+- Exposed Proton selection, GPU memory profiles, scaling quality, GameMode and the 60 FPS target.
+- Added local frame report summaries, copyable JSON, live command output and setup checks.
+- Added offscreen Qt integration tests for Linux CI.
+
+## [v0.9.0-nightly.20261225] - 2026-12-25
+
+Linux gameplay is unverified. Please [report a run](https://github.com/itzwayago/VIctory-Tux/issues/new?template=benchmark-report.yml) with hardware, driver, settings and a repeatable scene.
+
+- Adapted Darner fixes for worker scheduling, upload allocation retries, memory accounting and FidelityFX provider fallback.
+- Added a VRAM guard for texture upload bursts and optional GPU detiling with 8×8 groups.
+- Fixed Radeon memory detection with an explicit profile. Unknown GPUs use neutral driver settings.
+- Added frame capture, percentile reports and local A/B comparisons. No automatic uploads.
+- Nightly installs check the executable digest. The launcher backs up saves before rotating completed snapshots and preserves old backups.
+- Added Linux profile and installer checks plus a Windows GPU component test job.
+
+See [engineering notes](docs/NIGHTLY.md) for test conditions, source attribution and rollback switches.
+
 ## [v0.8.0] - 2026-11-30
 
 ### Highlights

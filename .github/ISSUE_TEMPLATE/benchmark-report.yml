@@ -13,7 +13,7 @@ body:
     id: build
     attributes:
       label: VIctory-Tux version or commit
-      placeholder: v0.9.0-nightly.20261225
+      placeholder: v0.10.0-nightly.20261225.5
     validations:
       required: true
   - type: textarea
@@ -62,7 +62,7 @@ body:
     id: preset
     attributes:
       label: Launcher Preset & Flags
-      placeholder: e.g. ./linux/play.sh balanced --gamescope --gs-filter=fsr
+      placeholder: bash linux/play.sh balanced --no-fg --bench --fps=40 --split-pacing
     validations:
       required: true
 
@@ -70,7 +70,7 @@ body:
     id: bench_output
     attributes:
       label: Frame report (JSON) or performance summary
-      description: Run with --bench and paste the output from View frame report. Please remove any personal information.
+      description: Open a capture in Benchmarks and copy the JSON. For comparisons, include both build tags, cap, split pacing and Wine reservation settings. Redact personal details.
       render: text
     validations:
       required: true
